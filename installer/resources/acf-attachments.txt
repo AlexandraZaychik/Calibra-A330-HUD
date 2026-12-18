@@ -1,0 +1,27 @@
+_obj_flags 13
+_v10_att_body -1
+_v10_att_file_stl CalibraHUD.obj
+_v10_att_gear -1
+_v10_att_phi_ref 0.000000000
+_v10_att_psi_ref 0.000000000
+_v10_att_the_ref 0.000000000
+_v10_att_wing -1
+_v10_att_x_acf_prt_ref 0.040000000
+_v10_att_y_acf_prt_ref 1.060000000
+_v10_att_z_acf_prt_ref 19.450000000
+_v10_is_internal 625279001
+_v10_steers_with_gear 0
+
+_obj_flags 8195
+_v10_att_body -1
+_v10_att_file_stl CalibraHUDGlass.obj
+_v10_att_gear -1
+_v10_att_phi_ref 0.000000000
+_v10_att_psi_ref 0.000000000
+_v10_att_the_ref 0.000000000
+_v10_att_wing -1
+_v10_att_x_acf_prt_ref 0.040000000
+_v10_att_y_acf_prt_ref 1.060000000
+_v10_att_z_acf_prt_ref 19.450000000
+_v10_is_internal 1
+_v10_steers_with_gear 0
