@@ -27,36 +27,37 @@ inline Polyline needle(double dots,bool vertical,double centre=510.,double locY=
     Polyline out;
     if(!std::isfinite(dots)) return out;
     double offset=std::clamp(dots,-2.,2.)*spacing;
-    for(Vec2 p:Polyline{{0,-11},{-15,0},{0,11},{15,0},{0,-11}}) {
-        if((dots>2 && p.x>0)||(dots< -2 && p.x<0)) continue;
+    const double tip=std::copysign(15.,dots);
+    Polyline shape{{0,-11},{tip,0},{0,11}};
+    if(std::abs(dots)<=2) {shape.push_back({-tip,0});shape.push_back({0,-11});}
+    for(auto p:shape)
         out.push_back(vertical?Vec2{1000+p.y,centre+offset+p.x}:Vec2{640+offset+p.x,locY+p.y});
-    }
-    // Drop the duplicate endpoint for either half-diamond.
-    if(dots< -2) out.erase(out.begin());
-    if(dots>2) out.pop_back();
     return out;
 }
-inline void landingScale(Canvas& b,const Frame& f,bool horizontalOnly) {
+inline void landingScale(Canvas& b,const Frame& f,const Guidance& g,bool horizontalOnly) {
     const auto& p=f.p;
     const bool low=f.phase==Phase::Taxi;
     const bool landing=landingDisplay(f);
     const double locY=low?621.:landing?786.:820., spacing=low?34.:54.;
     const double centre=f.xwind?shortMid:tapeMid;
-    auto scale=[&](double dots,bool vertical,bool blink){
-        if(blink && std::fmod(f.simTime,.5)>.25) return;
+    auto scale=[&](double dots,bool vertical,double since){
+        if(!Guidance::steadyOrBright(since,f.simTime)) return;
+        if(!std::isfinite(dots) && !f.s.on_ground) {
+            if(vertical) {
+                for(int j=0;j<3;++j) b.text(1000,centre-17+25*j,std::wstring(1,L"G/S"[j]),24,hud::kMid,true);
+            } else b.text(640,locY+9,L"LOC",25,hud::kMid,true);
+            return;
+        }
         for(int i:{-2,-1,1,2}) ring(b,vertical?1000:640+i*spacing,vertical?centre+i*spacing:locY,low?6:5);
         if(vertical) b.line(Polyline{{978,centre},{1022,centre}},3,true);
         else b.line(Polyline{{640,locY-18},{640,locY+18}},3,true);
         auto diamond=needle(dots,vertical,centre,locY,spacing);
         if(!diamond.empty()) b.line(diamond,3,true);
     };
-    const auto& mode=f.fma[0];
-    auto has=[&](const wchar_t* token){return mode.find(token)!=mode.npos;};
-    bool cat=(has(L"CAT 2")||has(L"CAT2")||has(L"CAT 3")||has(L"CAT3")) &&
-        f.s.radio_alt_ft>=15 && f.s.radio_alt_ft<=1000;
-    scale(p.loc,false,cat && (has(L"LOC")||has(L"LAND")||has(L"FLARE")) && std::abs(p.loc)>.25);
+    scale(p.loc,false,g.locScaleSince);
     if(horizontalOnly) return;
-    scale(p.gs,true,cat && (has(L"G/S")||has(L"LAND")) && std::abs(p.gs)>1);
+    scale(p.gs,true,g.gsScaleSince);
+    if(!p.marker.empty()) b.text(1090,891,p.marker,23,hud::kMid,true);
     if(!p.ident.empty()) b.text(64,758,p.ident,23,hud::kStart,true);
     if(std::isfinite(p.freq)) b.text(64,785,digits(p.freq,L"%.2f"),23,hud::kStart,true);
     if(std::isfinite(p.dme)) b.text(78,812,digits(p.dme,L"%.1f")+L" NM",23,hud::kStart,true);
@@ -89,7 +90,7 @@ inline std::wstring metricDigits(double meters,double feet) {
 // Both short tapes sit just above the aircraft reference. Keep baro and wind
 // anchored to the full display (DSC-34-SURV-70a-20-40, PDF 40, 42).
 
-constexpr double speedHalf=21*4.25, altHalf=250*.32;
+constexpr double speedHalf=10*4.25, altHalf=250*.32;
 // Keep the horizon out of the two instrument strips, including in a bank.
 // Work in the same angular canvas as the flight path symbols.
 inline void flightHorizon(Canvas& b,const Frame& f) {
@@ -102,6 +103,8 @@ inline void flightHorizon(Canvas& b,const Frame& f) {
     Polyline left{{50,mid-sh},{168,mid-sh},{168,mid+sh},{50,mid+sh}};
     const double altBottom=mid+ah+(f.xwind && f.p.altitude<f.s.ind_alt_ft-250 && !f.p.metric?34:0);
     Polyline right{{1024,mid-ah},{1157,mid-ah},{1157,altBottom},{1024,altBottom}};
+    const bool gsScale=!reduced && !s.on_ground && (f.ls || f.p.npa) && f.phase!=Phase::Takeoff;
+    if(gsScale) for(int j:{0,3}) right[j].x=972;
     Polyline line{direction(s,s.hdg_true-30,0),direction(s,s.hdg_true+30,0)};
     for(const auto& part:clip_segments_outside(line,left)) {
         if(!altitude) b.line(part,2.6,true);
@@ -109,7 +112,9 @@ inline void flightHorizon(Canvas& b,const Frame& f) {
     }
     if(reduced || !f.p.hdgOK) return;
     auto obscured=[&](Vec2 p) {
-        return (p.x>=50 && p.x<=188 && std::abs(p.y-mid)<=sh+3) ||
+        return (gsScale && p.x>949 && p.x<1030 && std::abs(p.y-mid)<150) ||
+               (!reduced && f.fmsApproach && p.x>184 && p.x<320 && std::abs(p.y-mid+48)<52) ||
+               (p.x>=50 && p.x<=188 && std::abs(p.y-mid)<=sh+3) ||
                (altitude && p.x>=1024 && p.x<=1157 && p.y>=mid-ah-3 && p.y<=altBottom+3);
     };
     const int start=int(std::floor(s.hdg_mag/5))*5;
@@ -133,11 +138,50 @@ inline void headingReferences(Canvas& b,const Frame& f) {
     const auto& s=f.s;
     auto at=[&](double az,double offset){return direction(s,az,offset/36.5714);};
     b.line(Polyline{at(s.hdg_true,16),at(s.hdg_true,-15)},2.6,true);
-    if(!std::isfinite(s.trk_true) || s.gs_kt<=0 ||
-       std::abs(deg(std::atan2(s.vy_fps*.3048,s.gs_kt*1852./3600)))>(landingDisplay(f)?3.5:1.)) return;
+    if(std::isfinite(f.p.headingTarget)) {
+        const double offset=wrap180(f.p.headingTarget-s.hdg_mag);
+        auto q=at(s.hdg_true+std::clamp(offset,-12.,12.),0);
+        if(std::abs(offset)<=12)
+            b.line(Polyline{{q.x,q.y-2},{q.x-10,q.y-20},{q.x+10,q.y-20}},3,true,true);
+        else b.text(q.x,q.y-12,digits(f.p.headingTarget,L"%03.0f"),23,hud::kMid,true);
+    }
+    if(!std::isfinite(s.trk_true) || s.gs_kt<=0) return;
     double t=s.trk_true;
+    // Do not put a second diamond inside the FPV (CSN 24508, fig 135).
+    const double path=deg(std::atan2(s.vy_fps*.3048,s.gs_kt*1852./3600));
+    if(std::abs(path)>(landingDisplay(f)?3.5:1.)) return;
+    const auto marker=at(t,-25), fpv=direction(s,t,path);
+    if(std::hypot(marker.x-fpv.x,marker.y-fpv.y)<26) return;
     if(std::abs(wrap180(t-s.hdg_true))>12.) return;
     b.line(Polyline{at(t,-17),at(t+.2,-25),at(t,-33),at(t-.2,-25)},2.6,true,true);
+}
+// CSN 13228. The bug lives between the G/S scale and the rolling window.
+inline void altitudeBug(Canvas& b,double y,bool managed,double right) {
+    constexpr double left=1029;
+    for(double k:{-1.,1.}) {
+        Polyline part{{left+5,y},{left,y+k*6},{left,y+k*29},{right,y+k*29},{right,y+k*11}};
+        if(managed) {
+            b.fill({{left+5,y},{left,y+k*6},{left,y+k*29},{left+10,y+k*29},{left+10,y}},true);
+            if(right>left+10) b.fill({{left+10,y+k*11},{left+10,y+k*29},{right,y+k*29},{right,y+k*11}},true);
+        }
+        b.line(part,2.5,true);
+    }
+}
+inline void reverseLabel(Canvas& b,hud::Scene& inverse,double x,double y,const std::wstring& str,double size) {
+    box(b,x,y-size*.35,str.size()*size*.31+4,size*.51,true);
+    inverse.has_main=true; inverse.rgb[1]=0; inverse.outline=0;
+    inverse.main.text(x,y,str,size,hud::kMid,true);
+}
+// DSC-34-SURV-70a-20-30, PDF 14-15. Continuous sides with alternating
+// filled and hollow cells. Keep the first solid block on the speed limit.
+inline void speedBand(Canvas& b,double x,double top,double bottom,bool upper) {
+    if(!(bottom>top)) return;
+    const double length=bottom-top;
+    box(b,x,(top+bottom)/2,5,length/2);
+    for(double d=0;d<length;d+=20) {
+        const double h=std::min(12.,length-d);
+        box(b,x,upper?bottom-d-h/2:top+d+h/2,5,h/2,true);
+    }
 }
 inline void tapes(Canvas& b,hud::Scene& inverse,const Frame& f,double airTime,bool altVisible,double trend) {
     const auto& p=f.p;
@@ -155,6 +199,18 @@ inline void tapes(Canvas& b,hud::Scene& inverse,const Frame& f,double airTime,bo
         }
         if(p.metric && std::isfinite(s.ind_alt_ft))
             b.text(a-5,baroY+36,metricDigits(p.currentM,s.ind_alt_ft)+L" M",26,hud::kMid,true);
+        // FMS profile deviation uses the altitude tape, independently of the NPA box.
+        const double diff=p.profile-s.ind_alt_ft;
+        if(std::isfinite(diff) && !(std::abs(p.profile-p.altitude)<120) && !f.xwind && !f.goAround && !s.on_ground) {
+            const double side=diff>0?-1.:1., py=mid+side*span;
+            if(std::abs(diff)<=540) ring(b,1038,mid-diff*.32,7);
+            else {
+                Polyline arc;
+                for(int i=0;i<=12;++i) arc.push_back({1038+8*std::cos(i*kPi/12),py-side*8*std::sin(i*kPi/12)});
+                b.line(arc,2.5,true,true);
+                b.text(1025,py+7,digits(std::min(99.,std::abs(diff)/100),L"%02.0f"),21,hud::kEnd,true);
+            }
+        }
         if(std::isfinite(p.altitude)) {
             double y=mid-(p.altitude-s.ind_alt_ft)*.32;
             bool outside=f.xwind?(y<top || y>bot):(y<top+17 || y>bot-17);
@@ -168,26 +224,17 @@ inline void tapes(Canvas& b,hud::Scene& inverse,const Frame& f,double airTime,bo
                 b.text(a-10,first,above?meters:label,26,hud::kMid,true);
                 b.text(a-10,first+31,above?label:meters,26,hud::kMid,true);
                 if(p.altConstraint) box(b,a-10,first+6,57,31);
-            } else if(outside) b.text(a-18,y<mid?top-10:bot+30,label,27,hud::kMid,true);
+            } else if(outside) {
+                const double base=y<mid?top-10:bot+30;
+                if(p.altManaged) reverseLabel(b,inverse,a-18,base,label,27);
+                else b.text(a-18,base,label,27,hud::kMid,true);
+            }
             if(!outside) {
-                // At capture, the rolling digits supply the value. Bracket
-                // their left edge instead of placing a target on the VS needle.
-                if(!s.on_ground && std::abs(p.altitude-s.ind_alt_ft)<10) {
-                    const double left=a-(std::abs(s.ind_alt_ft)>=10000?90:78);
-                    for(double side:{-1.,1.}) {
-                        double edge=mid+side*38;
-                        b.line(Polyline{{left+28,edge},{left,edge},{left,mid+side*7},
-                                         {left+7,mid}},p.altManaged?6:3,true);
-                    }
-                } else if(!p.metric && !s.on_ground) {
-                    double tx=a-129;
-                    box(b,tx,y,47,16,p.altManaged);
-                    if(p.altManaged) { inverse.has_main=true; inverse.rgb[1]=0; inverse.outline=0; }
-                    (p.altManaged?inverse.main:b).text(tx,y+8,label,23,hud::kMid,true);
-                } else {
-                    box(b,a+(s.on_ground?53:-96),y,12,15,p.altManaged);
-                    if(!p.metric) b.text(a-156,y+8,label,22,hud::kEnd,true);
-                }
+                const bool close=std::abs(y-mid)<51;
+                altitudeBug(b,y,p.altManaged,close?(std::abs(s.ind_alt_ft)>=10000?1041.:1053.):1058.);
+                // Multiples of 500 already have tape numerals. Keep the drum unobstructed.
+                if(std::abs(y-mid)>34 && std::abs(std::remainder(p.altitude,500.))>=90)
+                    b.text(a-12,y+8,digits(p.altitude/100),23,hud::kEnd,true);
             }
         }
     }
@@ -243,17 +290,23 @@ inline void tapes(Canvas& b,hud::Scene& inverse,const Frame& f,double airTime,bo
         if(p.managed) b.fill(triangle,true); else b.line(triangle,3,true,true);
     } else if(std::isfinite(target))
         b.text(x,y<mid?top-9:bot+30,digits(target),26,hud::kMid,true);
+    if(!s.on_ground && p.managed && f.fma[0].find(L"DES")!=std::wstring::npos &&
+       p.econMin<target && target<p.econMax)
+        for(double speed:{p.econMin,p.econMax}) if(inside(pos(speed)))
+            b.line(Polyline{{x+3,pos(speed)},{x+28,pos(speed)}},5,true);
+    if(!s.on_ground && f.fmsApproach && !f.goAround && !f.xwind && std::isfinite(s.gs_kt))
+        b.text(207,mid-42,L"GS "+digits(s.gs_kt),24,hud::kStart,true);
     if(f.phase==Phase::Rollout) return; // No airborne limits or stale takeoff flags.
     if(!s.on_ground && airTime>=10 && !p.stallMode && pos(p.vls)<bot) {
         double start=std::max(top,pos(p.vls));
         box(b,x+6,(bot+start)/2,5,(bot-start)/2);
-        if(pos(p.prot)<bot) b.line(Polyline{{x+6,std::max(top,pos(p.prot))},{x+6,bot}},8,true,false,true);
+        if(pos(p.prot)<bot) speedBand(b,x+6,std::max(top,pos(p.prot)),bot,false);
         if(pos(p.alpha)<bot) b.line(Polyline{{x+6,std::max(top,pos(p.alpha))},{x+6,bot}},9,true);
     }
     if(p.stallMode && airTime>=5 && pos(p.stall)<bot)
-        b.line(Polyline{{x+6,std::max(top,pos(p.stall))},{x+6,bot}},9,true);
+        speedBand(b,x+6,std::max(top,pos(p.stall)),bot,false);
     if(pos(p.vmax)>top)
-        b.line(Polyline{{x+6,top},{x+6,std::min(bot,pos(p.vmax))}},9,true,false,true);
+        speedBand(b,x+6,top,std::min(bot,pos(p.vmax)),true);
     if(inside(pos(p.vmo+6))) {
         double limit=pos(p.vmo+6);
         b.line(Polyline{{x+12,limit},{x+27,limit}},4,true);
@@ -336,7 +389,7 @@ inline bool rolling(const Frame& f) {
 // DSC-34-SURV-70a-20-30, PDF 34. The readout uses true north, the arrow is nose-relative.
 inline void windIndicator(Canvas& b,const Frame& f) {
     const auto& s=f.s;
-    if(f.phase==Phase::Taxi || f.declutter==2) return;
+    if(f.phase==Phase::Taxi || f.declutter==2 || !f.p.iasOK || !(s.ias_kt>100)) return;
     const double x=landingDisplay(f)?322:s.on_ground?295:362;
     if(!std::isfinite(s.wind_dir) || !std::isfinite(s.wind_kt) || s.wind_kt<0) {
         b.text(x,246,L"---/--",23,hud::kMid,true);
@@ -383,49 +436,109 @@ inline void groundSymbols(Canvas& b,const Frame& f,const Guidance& g) {
         b.line(Polyline{{q.x-13,q.y+57},{q.x,q.y+76},{q.x+13,q.y+57}},3,true,true);
         if(f.fd && std::isfinite(f.p.yaw)) {
             double x=q.x+f.p.yaw*180,y=q.y+119;
-            b.line(Polyline{{x-6,y+27},{x-6,y-15},{x,y-28},{x+6,y-15},{x+6,y+27}},3,true,true);
+            Polyline bar{{x-6,y+27},{x-6,y-15},{x,y-28},{x+6,y-15},{x+6,y+27}};
+            if(f.p.betaTarget) b.fill(bar,true); else b.line(bar,3,true,true);
         }
     }
     if(!rolling(f)) return;
     b.text(207,437,L"GS "+digits(f.s.gs_kt),24,hud::kStart,true);
+    for(int i=0;i<2;++i) {
+        using R=Pfd::Reverse;
+        auto r=f.p.reversers[i];
+        if(r==R::Stowed) continue;
+        double x=i?669:611;
+        constexpr double cy=213;
+        if(r==R::Transit) {
+            for(double side:{-1.,1.}) for(double start:{-16.,-4.,8.}) {
+                b.line(Polyline{{x+start,cy+16*side},{x+start+8,cy+16*side}},2.5,true);
+                b.line(Polyline{{x+16*side,cy+start},{x+16*side,cy+start+8}},2.5,true);
+            }
+        } else {
+            box(b,x,cy,16,16);
+            if(r==R::Deployed) b.text(x,cy+9,L"R",24,hud::kMid,true);
+            else for(double side:{-1.,1.})
+                b.line(Polyline{{x-16,cy+side*16},{x+16,cy-side*16}},2.5,true);
+        }
+    }
     if(g.accel>=0) return;
-    // Approximate scale in m/s^2. The manual does not specify the display gain.
-    for(int i=1;i<=3;i++) {
-        if(f.p.brake && i!=3 && i!=f.p.brake) continue;
-        double y=f.phase==Phase::Rollout?495+70.*i:510+60.*i;
-        if(i==3) b.line(Polyline{{191,y-9},{223,y-9}},3,true);
-        b.text(277,y,i==1?L"LOW":i==2?L"MED":L"MAX",24,hud::kMid,true);
-        if(i==f.p.brake) box(b,277,y-9,30,16);
+    if(f.p.brake==1 || f.p.brake==2) {
+        const double y=f.p.brake==1?565.:635.;
+        box(b,277,y-9,30,16);
+        b.text(277,y,f.p.brake==1?L"LOW":L"MED",24,hud::kMid,true);
     }
     double y=490+std::clamp(-g.accel*42.,0.,265.);
+    if(f.phase==Phase::Rejected && f.p.brake==3) b.text(207,y+30,L"RTO",23,hud::kMid,true);
     b.line(Polyline{{190,490},{224,490}},3,true);
     if(y>495) b.line(Polyline{{207,490},{207,y},{192,y-19},{207,y},{222,y-19}},3,true);
 }
 // DSC-34-SURV-70a-20-30, PDF 31 and 33. Signed elevation, not measured FPV.
 inline double finalFpa(const Frame& f) {
     if(f.ls && std::isfinite(f.p.slope)) return -f.p.slope;
+    if(std::isfinite(f.procedureFpa)) return f.procedureFpa;
     return f.p.trkFpa?f.p.selectedFpa:-3.;
 }
 inline bool showFinalFpa(const Frame& f,const Guidance& g) {
     return !f.s.on_ground && f.phase==Phase::Flight && f.fmsApproach &&
-        (f.ls || (f.gps && ((!f.fd && !f.ap) || f.declutter==2))) &&
+        (f.ls || (f.p.trkFpa && std::isfinite(f.p.selectedFpa) && !std::isfinite(f.procedureFpa)) ||
+         ((f.gps || f.p.npa) && ((!f.fd && !f.ap) || f.declutter==2))) &&
         !f.goAround && !g.flare && f.p.attOK && std::isfinite(finalFpa(f));
 }
-inline void finalFpaSymbol(Canvas& b,const Frame& f) {
+inline void finalFpaSymbol(Canvas& b,hud::Scene& inverse,const Frame& f,const Guidance& g) {
+    // During the temporary FPD selection cue, the director owns the value.
+    // Avoid drawing two points and two angles at the same elevation.
+    if(!f.ls && !std::isfinite(f.procedureFpa) && g.showDirector &&
+       f.simTime<g.fpaUntil && f.fma[0].find(L"FPA")!=std::wstring::npos) return;
     const double angle=finalFpa(f);
     auto at=[&](double offset){return direction(f.s,f.s.trk_true+offset,angle);};
-    auto left=at(-2.8), right=at(2.8);
+    // CSN 24508, illustration 135. The 5 degree rung is 112 image pixels
+    // below the horizon. Each LS segment spans about 47 px beyond a 56 px gap.
+    const double inner=f.ls?2.5:1.65, outer=f.ls?4.6:2.8;
+    auto left=at(-outer), right=at(outer);
     if(left.x==-9999 || right.x==-9999) return;
-    b.line(Polyline{left,at(-1.65)},2.6,true);
-    b.line(Polyline{at(1.65),right},2.6,true);
-    b.text(right.x+8,right.y+8,f.ls?L"LS":digits(angle,L"%.1f"),22,hud::kStart,true);
+    // Only the short touchdown ticks may straddle a runway edge. Trim the
+    // longer FPA strokes against the projected outline on wide/offset finals.
+    Polyline pavement;
+    if(f.ls && f.geometry) {
+        const auto& r=f.geometry->runway;
+        const auto& s=f.s;
+        const auto eye=aircraft_rotation(s)*Vec3{s.cam_eye_x,s.cam_eye_y,s.cam_eye_z};
+        const double a=rad(r.hdg);
+        const auto c=f.geometry->centre;
+        for(auto sign:Polyline{{-1,-1},{1,-1},{1,1},{-1,1}}) {
+            const double d=sign.y*r.length*.5,w=sign.x*r.width*.5;
+            double east=c.x-eye.x+d*std::sin(a)+w*std::cos(a);
+            double north=c.y-eye.y+d*std::cos(a)-w*std::sin(a);
+            double range=std::hypot(east,north);
+            double height=s.alt_ft*.3048+eye.z-r.alt_m+range*range/(2*kEarthRadius);
+            auto q=direction(s,deg(std::atan2(east,north)),-deg(std::atan2(height,range)));
+            if(q.x==-9999) {pavement.clear(); break;}
+            pavement.push_back(q);
+        }
+    }
+    auto segment=[&](Polyline points) {
+        if(pavement.empty()) b.line(points,2.6,true,false,!f.ls);
+        else for(const auto& part:clip_segments_outside(points,pavement)) b.line(part,2.6,true);
+    };
+    segment({left,at(-inner)});
+    segment({at(inner),right});
+    if(f.ls) reverseLabel(b,inverse,right.x+25,right.y+10,L"LS",25);
+    else {
+        const bool proc=std::isfinite(f.procedureFpa);
+        const bool selected=!proc && f.p.trkFpa && std::isfinite(f.p.selectedFpa);
+        const auto label=digits(angle,proc||selected?L"%.1f":L"%.0f")+L"\u00b0";
+        if(selected) b.text(right.x+8,right.y+8,label,22,hud::kStart,true);
+        else reverseLabel(b,inverse,right.x+42,right.y+8,label,22);
+        if(selected && f.fd && f.simTime<g.fpaUntil) {
+            auto q=at(0);ring(b,q.x,q.y,5,true);
+        }
+    }
 }
-inline void approach(Canvas& b,const Frame& f,const Guidance& g,const Runway* runway) {
-    if(!runway || !f.ls || !f.p.attOK || !f.p.hdgOK) return;
+inline void approach(Canvas& b,const Frame& f,const Guidance& g,const Runway* runway,double runwayTurn) {
+    if(!runway || !f.p.attOK || !f.p.hdgOK) return;
     const auto& s=f.s;
     const auto& p=f.p;
     const auto& r=*runway;
-    double crs=std::isfinite(p.course)?p.course+s.hdg_true-s.hdg_mag:r.hdg;
+    double crs=f.ls && std::isfinite(p.course)?p.course+s.hdg_true-s.hdg_mag+runwayTurn:r.hdg;
     if(std::abs(wrap180(crs-r.hdg))>15) return;
     auto offset=f.geometry->centre;
     auto eye=aircraft_rotation(s)*Vec3{s.cam_eye_x,s.cam_eye_y,s.cam_eye_z};
@@ -433,10 +546,10 @@ inline void approach(Canvas& b,const Frame& f,const Guidance& g,const Runway* ru
     double along=(offset.x-eye.x)*std::sin(a)+(offset.y-eye.y)*std::cos(a);
     double right=axisRight(offset,eye,r.hdg);
     if(h<=0 || along<=0) return;
-    // The transmitter anchors the beam even on an offset approach. Dots
-    // control validity and flashing only, never a guessed angular scale.
-    if(f.geometry->station && std::isfinite(p.course) && std::isfinite(p.loc) &&
-       !(g.excessSince>=0 && f.simTime-g.excessSince>2 && std::fmod(f.simTime,.5)>.25)){
+    // The transmitter anchors the beam even on an offset approach. LOC
+    // dots control validity and flashing only.
+    if(f.ls && f.geometry->station && std::isfinite(p.course) && std::isfinite(p.loc) &&
+       !(g.excessSince>=0 && f.simTime-g.excessSince>2 && !Guidance::blinkOn(f.simTime-g.excessSince-2))){
         auto station=*f.geometry->station;
         double farDistance=(station.x-eye.x)*std::sin(rad(crs))+(station.y-eye.y)*std::cos(rad(crs));
         double beamOffset=axisRight(station,eye,crs);
@@ -444,34 +557,54 @@ inline void approach(Canvas& b,const Frame& f,const Guidance& g,const Runway* ru
             auto range=std::hypot(d,beamOffset);
             return direction(s,crs+deg(std::atan2(beamOffset,d)),-deg(std::atan2(h+range*range/(2*kEarthRadius),range)));
         };
-        auto near=axis(std::max(h*2.5,10.)),far=axis(farDistance);
-        if(farDistance>0 && near.x>-5000 && far.x>-5000) b.line(Polyline{near,far},2.6,true);
+        // FIG-030-01: the LOC extension ends at the approach threshold.
+        const double threshold=along-r.length*.5;
+        const double stop=std::min(farDistance,locThresholdDistance(threshold,beamOffset,crs-r.hdg));
+        const double start=std::max(h*2.5,10.);
+        if(threshold>0 && stop>start) {
+            auto near=axis(start),far=axis(stop);
+            // End at the lateral deviation strip; keep the threshold end
+            // projected in the aircraft frame even when banking or crabbed.
+            const double limit=landingDisplay(f)?798.:832.;
+            if(near.y>limit && far.y<limit)
+                near=far+((limit-far.y)/(near.y-far.y))*(near-far);
+            if(near.x>-5000 && far.x>-5000 && far.y<limit) b.line(Polyline{near,far},2.6,true);
+        }
     }
-    // Estimated G/S angular scale, positive needle down. Reject off-pavement intersections.
-    if(!std::isfinite(p.gs) || !std::isfinite(p.loc) || std::abs(p.gs)>2) return;
-    const double descent=-finalFpa(f)+p.gs*.35;
-    if(!(descent>0)) return;
-    double dist=h/std::tan(rad(descent));
-    if(std::abs(dist-along)>r.length*.5) return;
-    // FCOM DSC-34-SURV-70a-20-30 P 24/30 (2). Project both edges so
-    // the touchdown bars bank with the runway. Keep a visible gap at range.
+    double dist;
+    if(f.ls) {
+        // CSN 24508 fig 135: a 45 px G/S needle displacement gives a
+        // 27 px touchdown displacement. This is a visual gain, not a
+        // receiver calibration. Zero deviation always sits on final FPA.
+        if(!std::isfinite(p.gs) || !std::isfinite(p.loc) ||
+           !Guidance::steadyOrBright(g.gsExcessSince,f.simTime)) return;
+        const double descent=-finalFpa(f)+std::clamp(p.gs,-2.,2.)*(54.*.60/36.5714);
+        if(!(descent>0)) return;
+        dist=h/std::tan(rad(descent));
+    } else {
+        if(!std::isfinite(f.npaTouchdownM)) return;
+        dist=along-r.length*.5+f.npaTouchdownM;
+    }
+    if(!(dist>0)) return;
+    // CSN 24508 / 135. Only the paved part of either sideline can carry
+    // a tick. Do not pin an out-of-runway intersection to a false target.
     auto edge=[&](double lateral) {
-        return direction(s,r.hdg+deg(std::atan2(lateral,dist)),
-                         -deg(std::atan2(h,std::hypot(dist,lateral))));
+        if(f.ls && std::abs(lateral)>=dist) return Vec2{-9999,-9999};
+        const double forward=f.ls?std::sqrt(dist*dist-lateral*lateral):dist;
+        if(std::abs(forward-along)>r.length*.5) return Vec2{-9999,-9999};
+        return direction(s,r.hdg+deg(std::atan2(lateral,forward)),
+                         -deg(std::atan2(h,std::hypot(forward,lateral))));
     };
-    auto left=edge(right-r.width*.5),rightEdge=edge(right+r.width*.5);
+    const auto left=edge(right-r.width*.5),rightEdge=edge(right+r.width*.5);
     if(left.x<-5000 || rightEdge.x<-5000) return;
-    double dx=rightEdge.x-left.x,dy=rightEdge.y-left.y;
-    double span=std::hypot(dx,dy);
-    if(!(span>0)) return;
-    double inset=std::min(8.,(span-8.)*.5);
-    for(int side:{-1,1}) {
-        auto anchor=side<0?left:rightEdge;
-        auto at=[&](double d) {
-            return Vec2{anchor.x+side*dx*d/span,anchor.y+side*dy*d/span};
-        };
-        b.line(Polyline{at(-inset),at(16.-inset)},3,true);
-    }
+    const auto delta=rightEdge-left;
+    const double span=std::hypot(delta.x,delta.y);
+    // Both ticks point inward. Preserve a central gap as perspective narrows.
+    const double length=std::min(f.ls?22.:16.,.5*(span-6.));
+    if(!(length>1.5)) return;
+    const auto inward=(1./span)*delta;
+    b.line(Polyline{left+1.5*inward,left+length*inward},3,true);
+    b.line(Polyline{rightEdge-1.5*inward,rightEdge-length*inward},3,true);
 }
 inline void reducedSpeed(Canvas& b,const Frame& f) {
     const double v=f.s.ias_kt;
@@ -480,7 +613,7 @@ inline void reducedSpeed(Canvas& b,const Frame& f) {
     box(b,105,mid,30,16);
     b.line(Polyline{{141,mid-speedHalf},{141,mid+speedHalf}},3,true);
     for(double y:{mid-speedHalf,mid+speedHalf}) b.line(Polyline{{65,y},{161,y}},3,true);
-    for(int i=std::max(30,int(v/10)*10-20);i<=v+21;i+=10) {
+    for(int i=std::max(30,int(v/10)*10-10);i<=v+10;i+=10) {
         double y=mid-(i-v)*4.25;
         if(std::abs(y-mid)<26 || std::abs(y-mid)>speedHalf-4) continue;
         b.line(Polyline{{131,y},{151,y}},3,true);
@@ -490,15 +623,21 @@ inline void reducedSpeed(Canvas& b,const Frame& f) {
 }
 
 namespace port {
-inline void nonPrecision(Canvas& b,const Pfd& p) {
-    for(int i:{-2,-1,1,2}) {
-        double d=i*54.;
-        b.line(Polyline{{640+d,815},{640+d,825}},3,true);
-        b.line(Polyline{{995,510+d},{1005,510+d}},3,true);
+inline void nonPrecision(Canvas& b,const Frame& f) {
+    const auto& p=f.p;
+    for(bool vertical:{false,true}) {
+        const double dots=vertical?p.vdev:p.ldev;
+        auto at=[&](double d,double side){return vertical?Vec2{1000+side,(f.xwind?shortMid:tapeMid)+d}:Vec2{640+d,820+side};};
+        for(int i:{-2,-1,1,2}) {auto q=at(i*54.,0);ring(b,q.x,q.y,5);}
+        b.line(Polyline{at(0,-18),at(0,18)},3,true);
+        if(!std::isfinite(dots)) continue;
+        double d=54*std::clamp(dots,-2.,2.);
+        if(std::abs(dots)<=2) {
+            auto q=at(d,0);box(b,q.x,q.y,vertical?15:9,vertical?9:15);
+        } else {
+            double edge=d+std::copysign(9.,d);
+            b.line(Polyline{at(d,-15),at(edge,-15),at(edge,15),at(d,15)},3,true);
+        }
     }
-    b.line(Polyline{{640,800},{640,840}},3,true);
-    b.line(Polyline{{980,510},{1020,510}},3,true);
-    if(std::isfinite(p.ldev)) box(b,640+54*std::clamp(p.ldev,-2.,2.),820,9,15);
-    if(std::isfinite(p.vdev)) box(b,1000,510+54*std::clamp(p.vdev,-2.,2.),15,9);
 }
 }

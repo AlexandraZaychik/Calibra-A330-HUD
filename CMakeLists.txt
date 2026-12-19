@@ -1,7 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
-project(CalibraHUD LANGUAGES CXX)
+project(ToLissHUD VERSION 0.2 LANGUAGES CXX)
+include(cmake/ocrad.cmake)
 set(SDK_ROOT "E:/cxx_project/_lib/SDK" CACHE PATH "X-Plane SDK")
-set(BIRDIE "${CMAKE_CURRENT_SOURCE_DIR}/参考资料/msfs-hud" CACHE PATH "Birdie source")
+set(BIRDIE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/birdie" CACHE PATH "Birdie source")
 set(src "${BIRDIE}/src")
 # Keep the stock rolling digits and tape. Adapt the Airbus window and ladder
 # in a build-local copy so the upstream checkout remains untouched.
@@ -28,6 +29,31 @@ void altitude_frame(Batch& B, const Settings& set, double alt) {
   ${frame_code}
 }
 }")
+# CSN 13228 / 13250. Keep the VS transform on the shortened tape,
+# but replace the drum and its separately animated frame in X-WIND.
+string(REPLACE "B.line(Polyline{{ALT_LINE_X, top}, {ALT_LINE_X, bot}}, w, true);" [=[
+    const double gap = set.alt_len < .5 ? 19. : 0.;
+    B.line(Polyline{{ALT_LINE_X, top}, {ALT_LINE_X, TAPE_MID-gap}}, w, true);
+    B.line(Polyline{{ALT_LINE_X, TAPE_MID+gap}, {ALT_LINE_X, bot}}, w, true);
+]=] scene "${scene}")
+string(REPLACE "const double a = std::abs(alt);" [=[
+    const double a = std::abs(alt);
+    if (set.alt_len < .5) {
+      B.text(1102., TAPE_MID+10, fmt("%lld",pyround(alt/20.)*20),28,kMid,true);
+      return drum;
+    }
+    if (alt < 0) {
+      for(int j=0;j<3;++j) B.text(1068, TAPE_MID-6+j*11, std::wstring(1,L"NEG"[j]),12,kMid,true);
+    }
+]=] scene "${scene}")
+string(REPLACE [=[(alt < 0 ? L"-" : L"") + fmt]=] "fmt" scene "${scene}")
+string(REPLACE "B.set_xform(groups(set).alt);" [=[
+  B.set_xform(groups(set).alt);
+  if (set.alt_len < .5) {
+    B.line(Polyline{{1056,TAPE_MID-19},{1148,TAPE_MID-19},{1148,TAPE_MID+19},{1056,TAPE_MID+19}},3,true,true);
+    return;
+  }
+]=] scene "${scene}")
 # Leave clearance for three hundreds digits at FL100 and above.
 string(REPLACE "{1057.3, 529.6}" "{std::abs(alt)>=10000?1043.0:1057.3, 529.6}" scene "${scene}")
 string(REPLACE "{1057.3, 491.4}" "{std::abs(alt)>=10000?1043.0:1057.3, 491.4}" scene "${scene}")
@@ -49,14 +75,33 @@ add_library(symbols STATIC
   ${src}/core/camera.cpp ${src}/core/runway.cpp ${src}/core/border.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/hud_scene.cpp ${src}/hud/terrain_draw.cpp
   ${src}/terrain/terrain_gpu.cpp ${src}/render/d2d.cpp)
+set(hud_font "${CMAKE_CURRENT_SOURCE_DIR}/third_party/barlow/Barlow-Medium.ttf")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${hud_font}")
+file(READ "${hud_font}" font_hex HEX)
+string(REGEX REPLACE "(..)" "0x\\1," font_bytes "${font_hex}")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/hud_font.inc" CONTENT "@font_bytes@" @ONLY)
+target_include_directories(symbols PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(symbols PUBLIC "${src}" "${BIRDIE}/third_party")
 target_compile_features(symbols PUBLIC cxx_std_20)
 target_compile_definitions(symbols PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
 target_compile_options(symbols PUBLIC /utf-8 /MP)
-add_library(CalibraHUD MODULE plugin.cpp)
-target_include_directories(CalibraHUD PRIVATE "${SDK_ROOT}/CHeaders/XPLM")
-target_compile_definitions(CalibraHUD PRIVATE IBM=1 LIN=0 APL=0 XPLM200 XPLM210 XPLM300 XPLM301 XPLM303)
-target_link_libraries(CalibraHUD PRIVATE symbols "${SDK_ROOT}/Libraries/Win/XPLM_64.lib" opengl32)
-set_target_properties(CalibraHUD PROPERTIES OUTPUT_NAME win SUFFIX ".xpl")
+add_library(ToLissHUD MODULE plugin.cpp)
+target_include_directories(ToLissHUD PRIVATE "${SDK_ROOT}/CHeaders/XPLM")
+target_compile_definitions(ToLissHUD PRIVATE IBM=1 LIN=0 APL=0 XPLM200 XPLM210 XPLM300 XPLM301 XPLM303)
+target_link_libraries(ToLissHUD PRIVATE symbols ocrad "${SDK_ROOT}/Libraries/Win/XPLM_64.lib" opengl32)
+set_target_properties(ToLissHUD PROPERTIES OUTPUT_NAME win SUFFIX ".xpl")
 add_executable(preview EXCLUDE_FROM_ALL preview.cpp)
 target_link_libraries(preview PRIVATE symbols)
+
+# Isolated read-only replay. The test executable supplies its own SDK datarefs.
+add_executable(npa_audit EXCLUDE_FROM_ALL tests/npa_audit.cpp)
+target_link_libraries(npa_audit PRIVATE symbols)
+target_include_directories(npa_audit PRIVATE "${SDK_ROOT}/CHeaders/XPLM" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(npa_audit PRIVATE IBM=1 LIN=0 APL=0 XPLM200 XPLM210 XPLM300 XPLM301 XPLM303)
+add_executable(nd_audit EXCLUDE_FROM_ALL tests/nd_audit.cpp)
+target_include_directories(nd_audit PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(nd_audit PRIVATE symbols ocrad)
+add_executable(nd_gl_audit EXCLUDE_FROM_ALL tests/nd_gl_audit.cpp)
+target_include_directories(nd_gl_audit PRIVATE "${SDK_ROOT}/CHeaders/XPLM" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(nd_gl_audit PRIVATE IBM=1 LIN=0 APL=0 XPLM200 XPLM210 XPLM300 XPLM301 XPLM303)
+target_link_libraries(nd_gl_audit PRIVATE symbols ocrad opengl32)

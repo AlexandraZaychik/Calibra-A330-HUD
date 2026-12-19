@@ -34,7 +34,7 @@ struct Collimator {
         return true;
     }
 
-    bool update(const float* a,const float* p,bool calibra=false) {
+    bool update(const float* a,const float* p,bool calibra=false,bool lr330=false) {
         for (int i=0;i<16;++i) if (!std::isfinite(a[i]) || !std::isfinite(p[i])) return false;
         if (p[0]<=0 || p[5]<=0 || p[11]>-.9 || std::abs(a[15]-1)>.001) return false;
         for (int col=0;col<3;++col) {
@@ -59,7 +59,7 @@ struct Collimator {
         };
         static_assert(std::size(aperture)==std::tuple_size_v<decltype(pane)>);
         // OBJ attachment minus reference CG, feet. Preserve the default eye-to-pane vector.
-        const double dx=calibra?.04:0, dy=calibra?4.34:4.4, dz=calibra?-69.834:-33.25;
+        const double dx=calibra?.04:0, dy=calibra?4.34:4.4, dz=lr330?(19.45-97.0):calibra?-69.834:-33.25;
         for (size_t i=0;i<pane.size();++i) {
             const auto [x,y]=aperture[i];
             // Mid-plane of the 5.5 mm combiner, tilted four degrees.

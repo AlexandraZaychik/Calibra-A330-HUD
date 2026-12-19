@@ -7,14 +7,89 @@ void altitude_frame(Batch&, const Settings&, double);
 }
 
 namespace port {
+// Keep the original phase even when a draw callback arrives slightly late.
+// Never queue a burst of catch-up renders after a pause.
+struct RenderCadence {
+    double next=-1;
+    bool due(double now) {
+        constexpr double period=1./60;
+        if(now+.001<next) return false;
+        next=(now-next>=period ? now : next)+period;
+        return true;
+    }
+};
+
+// Keep each ToLiss pair coherent across a brief read failure. Explicit
+// invalidity, a time discontinuity or a sustained loss clears the pair.
+struct PfdPair {
+    double a=0,b=0,seen=-1;
+    void sample(double& x,double& y,double now,bool enabled,double tau=0) {
+        const double dt=now-seen;
+        if(!enabled || dt<0 || dt>.15) seen=-1;
+        if(enabled && std::isfinite(x) && std::isfinite(y)) {
+            auto track=[&](double old,double value) {
+                if(seen<0 || tau==0) return value;
+                // Filter small angular noise, but shorten lag during manoeuvres.
+                const double gain=1+std::min(12.,std::abs(value-old)/.12);
+                return old+(value-old)*(-std::expm1(-dt*gain/tau));
+            };
+            a=track(a,x); b=track(b,y); seen=now;
+        }
+        x=seen<0?absent:a; y=seen<0?absent:b;
+    }
+};
+struct TolissInputs {
+    PfdPair attitude,vector,orders,vertical;
+    double lastSim=-1;
+    void update(Frame& f) {
+        if(!f.toliss || f.simTime<lastSim || f.simTime-lastSim>1) *this={};
+        if(!f.toliss) return;
+        lastSim=f.simTime;
+        auto& p=f.p;
+        attitude.sample(p.pitch,p.bank,f.time,p.attOK,.085);
+        p.attOK=p.attOK && std::isfinite(p.pitch);
+        vector.sample(p.drift,p.fpa,f.time,p.attOK && p.hdgOK && !f.s.on_ground,.12);
+        orders.sample(p.fdPitch,p.fdRoll,f.time,p.attOK && f.fd && !f.s.on_ground);
+        double vs=p.vertical;
+        vertical.sample(p.vertical,vs,f.time,p.altOK);
+        // Never leave XP motion in the display state when a channel expires.
+        f.s.pitch_deg=f.s.bank_deg=f.s.vy_fps=0;
+    }
+};
+
+// Pfd::read has already checked the dataref ranges. Never use disagreement
+// with the simulator as a validity test for a captain-side indication.
+inline unsigned applyPfd(Frame& f) {
+    unsigned sources=0;
+    const auto& p=f.p;
+    if(p.attOK && std::isfinite(p.pitch)) { f.s.pitch_deg=-p.pitch; sources|=1; }
+    if(p.attOK && std::isfinite(p.bank)) { f.s.bank_deg=-p.bank; sources|=2; }
+    if(p.altOK && std::isfinite(p.vertical)) { f.s.vy_fps=p.vertical/60; sources|=4; }
+    return sources;
+}
+
+inline OptVec2 pfdVector(const Frame& f) {
+    const auto& p=f.p;
+    if(f.s.on_ground || !p.attOK || !p.hdgOK || !std::isfinite(p.drift) || !std::isfinite(p.fpa))
+        return {};
+    auto v=direction(f.s,f.s.hdg_true+p.drift,p.fpa);
+    if(v.x==-9999 && v.y==-9999) return {};
+    return v;
+}
+
 // DSC-34-SURV-70a-20-30 p.18. Limit in the aircraft plane before applying head rotation.
-inline void vectorSymbol(hud::Batch& batch, const Frame& frame, const Model& model,const Guidance& guidance) {
+inline void vectorSymbol(hud::Batch& batch, const Frame& frame, const Model& model,const Guidance& guidance,unsigned& sources) {
     // Stationary track is undefined. Blend from the nose on the horizon
     // to measured track without changing the speed used for acceleration.
     const auto& s=frame.s;
     auto q=direction(s,s.hdg_true,0);
     double u=q.x,w=q.y;
-    if(!s.on_ground || s.gs_kt>2) {
+    if(auto v=pfdVector(frame)) {
+        u=v->x; w=v->y;
+        sources|=8;
+    } else if(frame.toliss && !s.on_ground) {
+        return;
+    } else if(!s.on_ground || s.gs_kt>2) {
         if(!model.velocity() || norm_xy(*model.velocity())<=1) {
             if(!s.on_ground) return;
         } else {
@@ -26,27 +101,20 @@ inline void vectorSymbol(hud::Batch& batch, const Frame& frame, const Model& mod
             w+=k*(329.143-focal*v.y/v.z-w);
         }
     }
-    if(!frame.s.on_ground && std::isfinite(frame.p.drift) && std::isfinite(frame.p.fpa)){
-        auto q=direction(frame.s,frame.s.hdg_true+frame.p.drift,frame.p.fpa);
-        if(std::hypot(q.x-u,q.y-w)<30) {u=q.x;w=q.y;}
-    }
     double x = std::clamp(u, 255., frame.ls?895.:990.), y = std::clamp(w, 164., 974.);
     batch.set_xform({});
     if(!rolling(frame)) energy(batch,frame,guidance,x,y,u,w);
     director(batch,frame,guidance,u,w);
-    if (guidance.pulse) {
-        for (double dx:{-25.,25.})
-            batch.fill(Polyline{{x+dx-9,y-6},{x+dx,y-28},{x+dx+9,y-6}},true);
-    }
     const double ra=frame.s.radio_alt_ft;
     if (!frame.s.on_ground && ra>=0 && ra<2500) {
         int step=ra>=50?10:ra>=10?5:1;
-        double size=ra>400?24:ra<frame.dh+100?34:30;
+        const bool bold=frame.dh>0 && ra<frame.dh+100;
+        double size=ra>400?24:bold?34:29;
         auto value=std::to_wstring(std::lround(ra/step)*step);
-        double base=std::min(y+(landingDisplay(frame)?68.:91.),978.);
+        double base=std::min(y+(landingDisplay(frame)?80.:91.),978.);
         batch.text(x,base,value,size,hud::kMid,true);
-        if (ra<frame.dh+100) batch.text(x+1.5,base,value,size,hud::kMid,true);
-        if (frame.phase!=Phase::Takeoff && !frame.goAround && frame.dh>0 && ra<=frame.dh)
+        if (bold) batch.text(x+1.5,base,value,size,hud::kMid,true);
+        if (Guidance::visibleSince(guidance.dhAt,frame.simTime))
             batch.text(x,base+34,L"DH",28,hud::kMid,true);
     }
     bool clipped = x != u || y != w;
@@ -79,9 +147,21 @@ inline void vectorSymbol(hud::Batch& batch, const Frame& frame, const Model& mod
     stroke({{x-r,y},{x-48,y}});
     stroke({{x+r,y},{x+48,y}});
     stroke({{x,y-r},{x,y-32}});
+    // FCOM PDF 23, 53. Both stems start on the FPV wings, inside the delta bar.
+    if(rolling(frame) && frame.p.spoilers)
+        for(double side:{-1.,1.}) box(batch,x+side*37,y-14,10,10,true);
+    if (guidance.pulse) {
+        for (double ax:{x-26.,x+26.}) {
+            batch.line(Polyline{{ax,y},{ax,y-23}},3.5,true);
+            batch.line(Polyline{{ax-6,y-15},{ax,y-25},{ax+6,y-15}},3.5,true);
+        }
+    }
 }
 
 struct Hud {
+    ApproachStabilizer runwayMotion;
+    TolissInputs inputs;
+    unsigned sources=0;
     bool trendVisible=false;
     Settings settings;
     Model model{settings};
@@ -99,9 +179,8 @@ struct Hud {
         settings.show_tdz=false;
     }
     bool render(Frame f, std::vector<uint8_t>& pixels) {
-        if(std::abs(f.p.pitch+f.s.pitch_deg)<.5) f.s.pitch_deg=-f.p.pitch;
-        if(std::abs(f.p.bank+f.s.bank_deg)<.5) f.s.bank_deg=-f.p.bank;
-        if(std::abs(f.p.vertical-f.s.vy_fps*60)<100) f.s.vy_fps=f.p.vertical/60;
+        inputs.update(f);
+        sources=applyPfd(f);
         guidance.update(f);
         auto rw=f.geometry?&f.geometry->runway:nullptr;
         if(f.declutter==2) f.xwind=false;
@@ -123,12 +202,14 @@ struct Hud {
         settings.show_alt=normal && !roll && f.p.altOK;
         settings.sty_alt="airbus";
         settings.show_roll=normal && !ground && f.p.attOK;
-        settings.show_vs=normal && !ground;
+        settings.show_vs=normal && !ground && (!f.toliss || (sources&4));
         settings.show_hdg=!reduced && f.p.hdgOK && f.p.attOK;
         settings.show_att=normal && !ground && f.p.attOK;
-        const bool maskedHorizon=(normal || (reduced && landingDisplay(f))) && (!ground || f.phase==Phase::Rollout) && f.p.attOK && f.p.iasOK &&
+        const bool horizon=f.p.attOK && std::abs(f.s.bank_deg)<=71 && f.s.pitch_deg>=-39 && f.s.pitch_deg<=20;
+        const bool maskedHorizon=horizon && (normal || (reduced && landingDisplay(f))) && (!ground || f.phase==Phase::Rollout) && f.p.attOK && f.p.iasOK &&
                                  (f.p.altOK || ground) && std::abs(f.s.pitch_deg)<40;
-        settings.show_horizon=f.p.attOK && !maskedHorizon;
+        settings.show_horizon=horizon && !maskedHorizon;
+        if(!horizon) settings.show_hdg=false;
         if(maskedHorizon) settings.show_hdg=false;
         settings.sty_ladder=compact?"compact_airbus":"airbus";
         settings.show_pitch_minor=false;
@@ -139,6 +220,7 @@ struct Hud {
         if(!f.p.attOK || !f.p.hdgOK) rw=nullptr;
         if(f.ls && rw && std::isfinite(f.p.course) &&
            std::abs(wrap180(f.p.course+f.s.hdg_true-f.s.hdg_mag-rw->hdg))>15) rw=nullptr;
+        const double runwayTurn=runwayMotion.update(f,rw);
         model.update(f.s, f.time);
         // The port draws RA below its own FPV. Suppress the stock side readout and overlapping threshold label.
         auto display=f.s;
@@ -175,9 +257,12 @@ struct Hud {
         inverse.main=labels.main;
         auto& b=labels.main;
         windIndicator(b,f);
-        if(settings.show_alt && !ground && !initialClimb && !f.goAround &&
-           f.mda>0 && f.s.ind_alt_ft<=f.mda)
-            b.text(928,(f.xwind?shortMid:tapeMid)+10,L"MDA",25,hud::kMid,true);
+        if(f.p.attOK && !ground && (f.s.pitch_deg < -34 || f.s.pitch_deg>20)) {
+            double sign=f.s.pitch_deg<0?1.:-1.;
+            b.line(Polyline{{480,500-90*sign},{640,500+90*sign},{800,500-90*sign}},8,true);
+        }
+        if(settings.show_alt && Guidance::visibleSince(guidance.minimumAt,f.simTime))
+            b.text(1095,tapeMid+fullSpan+(f.p.metric?164:110),L"MINIMUM",24,hud::kMid,true);
         const double trend=model.filters().trend10();
         trendVisible=f.p.iasOK && speedTrendVisible(trendVisible,trend);
         if(normal && f.phase!=Phase::Rejected) tapes(b,inverse,f,guidance.airTime,settings.show_alt,trendVisible?trend:0.);
@@ -201,13 +286,13 @@ struct Hud {
         if(guidance.flag(1,f.simTime)) b.text(640,425,L"HDG",29,hud::kMid,true);
         if(guidance.flag(2,f.simTime)) b.text(126,520,L"SPD",32,hud::kMid,true);
         if(guidance.flag(3,f.simTime) && normal && !roll) b.text(1100,520,L"ALT",32,hud::kMid,true);
-        if(f.p.npa && !ground && !initialClimb && !reduced && !f.ls) nonPrecision(b,f.p);
+        if(f.p.npa && !ground && !initialClimb && !reduced && !f.ls) nonPrecision(b,f);
         if(ground) groundSymbols(b,f,guidance);
         if(!reduced && !initialClimb && (f.ls || (ground && std::isfinite(f.p.loc))))
-            landingScale(b,f,ground);
-        if(showFinalFpa(f,guidance)) finalFpaSymbol(b,f);
-        approach(b,f,guidance,rw);
-        annunciations(labels.main,f,guidance);
+            landingScale(b,f,guidance,ground);
+        if(showFinalFpa(f,guidance)) finalFpaSymbol(b,inverse,f,guidance);
+        approach(b,f,guidance,rw,runwayTurn);
+        annunciations(labels.main,inverse,f,guidance);
         if (f.declutter!=2) {
             auto& b=scene.main;
             b.set_xform({});
@@ -217,8 +302,8 @@ struct Hud {
             scene.main.set_xform({});
             flightHorizon(scene.main,f);
         }
-        if(!ground && !reduced && f.p.attOK && f.p.hdgOK) headingReferences(scene.main,f);
-        if(f.p.attOK && f.p.hdgOK) vectorSymbol(scene.main, f, model,guidance);
+        if(!ground && !reduced && horizon && f.p.hdgOK) headingReferences(scene.main,f);
+        if(f.p.attOK && f.p.hdgOK) vectorSymbol(scene.main, f, model,guidance,sources);
         auto commands=hud::commands(scene,f.brightness);
         if(frame.has_main) {
             frame.clip=scene.clip;

@@ -12,11 +12,11 @@ struct Controls {
     double releaseAt=0;
     XPLMDataRef access[4]{};
     struct Key {const char* name;const char* label;XPLMCommandRef ref=nullptr;};
-    Key keys[5]={{"CalibraHUD/stow_toggle","Stow / deploy combiner"},
-                 {"CalibraHUD/xwind","NORM / X-WIND"},
-                 {"CalibraHUD/declutter","Cycle declutter"},
-                 {"CalibraHUD/brighter","Brightness +"},
-                 {"CalibraHUD/dimmer","Brightness -"}};
+    Key keys[5]={{"ToLissHUD/stow_toggle","Stow / deploy combiner"},
+                 {"ToLissHUD/xwind","NORM / X-WIND"},
+                 {"ToLissHUD/declutter","Cycle declutter"},
+                 {"ToLissHUD/brighter","Brightness +"},
+                 {"ToLissHUD/dimmer","Brightness -"}};
     static float read(void* p){return *static_cast<float*>(p);}
     static void write(void* p,float v){if (std::isfinite(v)) *static_cast<float*>(p)=std::clamp(v,0.f,1.f);}
     static int handle(XPLMCommandRef cmd,XPLMCommandPhase phase,void* p) {
@@ -34,7 +34,7 @@ struct Controls {
         return 1;
     }
     void start(XPLMMenuID menu) {
-        const char* names[]={"CalibraHUD/brightness","CalibraHUD/stow","CalibraHUD/xwind_active","CalibraHUD/pressed"};
+        const char* names[]={"ToLissHUD/brightness","ToLissHUD/stow","ToLissHUD/xwind_active","ToLissHUD/pressed"};
         float* values[]={&brightness,&stow,&xwind,&pressed};
         for (int i=0;i<4;i++) access[i]=XPLMRegisterDataAccessor(names[i],xplmType_Float,i==0,
             nullptr,nullptr,read,i==0?write:nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,

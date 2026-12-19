@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "pfd.hpp"
+#include "mcdu.hpp"
 #include "core/geo.h"
 #include "render/d2d.h"
 #include <algorithm>
@@ -20,7 +21,7 @@ struct ApproachGeometry {
 };
 struct Frame {
     Phase phase=Phase::Flight;
-    bool taxiReduced=false;
+    bool taxiReduced=false, toliss=false;
     SimState s;
     Pfd p;
     double time=0, simTime=0, ox=0, oy=0, brightness=1;
@@ -28,8 +29,12 @@ struct Frame {
     int width=0, height=0, declutter=0;
     bool ap=false, fd=false, xwind=false, gear=false, ls=false, gps=false;
     bool fmsApproach=false;
-    bool goAround=false, autoland=false, fdValid=false;
-    double pitchOrder=0, bankOrder=0, dh=0, mda=0;
+    double npaTouchdownM=absent;
+    double procedureFpa=absent;
+    bool ndObserved=false;
+    std::string procedure,fasId;
+    bool goAround=false, autoland=false;
+    double pitchOrder=absent, bankOrder=absent, dh=0, mda=0;
     std::string airport, runway;
     std::optional<ApproachGeometry> geometry;
     std::array<std::wstring,3> fma{};
@@ -39,7 +44,39 @@ struct Frame {
     Polyline paneCanvas; // Combiner rim in unscaled HUD coordinates, before texture projection.
 };
 
-// DSC-34-SURV-70a-20-50, PDF 45-47. Airbus can split MAN and TOGA/FLX
+// FCOM 70a-20-30 p.32. Ordinary NAV/GPSS is not evidence of GPS PRIMARY.
+inline void setNpaGuidance(Frame& f,const std::string& active,GpsPrimary primary) {
+    const auto final=active.find("FINAL ");
+    const auto app=final==active.npos ? active.npos : active.find_first_not_of(' ',final+5);
+    const bool finalApp=(app!=active.npos && active.compare(app,3,"APP")==0) ||
+                        active.find("F-APP")!=active.npos;
+    if(!f.ls && finalApp) f.p.npa=true;
+    f.gps=primary==GpsPrimary::Available ||
+          (primary==GpsPrimary::Unknown && (finalApp || f.p.npaValid));
+    // Both fallback needles come from XP GPS. Its validity flags can lag
+    // behind an explicit ToLiss GPS PRIMARY LOST indication.
+    if(primary==GpsPrimary::Lost) f.p.ldev=f.p.vdev=absent;
+}
+
+template<class Reader>
+void readA330Approach(Frame& f,Reader& reader,GpsPrimary primary,bool finalApp) {
+    if(f.ls || f.goAround || f.s.on_ground || !f.fmsApproach) return;
+    auto n=[&](const char* key){return reader.number(key,absent);};
+    const bool approach=n("sim/cockpit2/radios/indicators/ian_mode")==2 &&
+                        n("sim/cockpit/radios/gps_cdi_sensitivity")>=5;
+    if(!finalApp && !approach) return;
+    f.fasId=trim(reader.layer("sim/cockpit2/radios/indicators/fas_id"));
+    f.p.npa=true;
+    f.p.npaValid=n("sim/cockpit/radios/gps_fromto")==1 && primary!=GpsPrimary::Lost;
+    if(f.p.npaValid) {
+        f.p.ldev=checked(n("sim/cockpit2/radios/indicators/gps_hdef_dots_pilot"),-10,10);
+        if(n("sim/cockpit/radios/gps_has_glideslope")==1)
+            f.p.vdev=checked(n("sim/cockpit/radios/gps_vdef_dot"),-10,10);
+    }
+    setNpaGuidance(f,finalApp?"FINAL APP":"",primary);
+}
+
+// DSC-34-SURV-70a-20-50, PDF 45-47. ToLiss can split MAN and TOGA/FLX
 // over two rows. SRS and RWY are guidance modes, not thrust selections.
 inline bool takeoffThrust(const Frame& f) {
     auto thrust=[](const std::wstring& row) {
@@ -87,6 +124,19 @@ inline bool landingDisplay(const Frame& f) {
     return f.phase==Phase::Rollout || f.phase==Phase::Flare ||
            (f.phase==Phase::Flight && !f.goAround && (f.fmsApproach || f.gear));
 }
+struct DirectorAxis {
+    double older=0,previous=0,value=0;
+    void update(double sample,double dt) {
+        if(dt<0 || dt>.25) { older=previous=value=sample; return; }
+        if(dt==0) return;
+        // A single bad FD target must not pull the circle across the pane.
+        const double median=std::clamp(sample,std::min(older,previous),std::max(older,previous));
+        older=previous;
+        previous=sample;
+        value+=(median-value)*(-std::expm1(-dt/.055));
+    }
+};
+
 struct Guidance {
     // Approximate transient mode boxes when the source only publishes text.
     std::wstring landingMode, thrustMode;
@@ -107,13 +157,20 @@ struct Guidance {
     enum class Alert { Normal, Pulse, Flash };
     Alert alert=Alert::Normal;
     double alertStarted=0;
+    // Start bright on each event. One second on, one second off in simulation time.
+    static bool blinkOn(double elapsed) {
+        return std::fmod(elapsed+1e-9,2.)<1.;
+    }
+    static bool steadyOrBright(double start,double now) {
+        return start<0 || blinkOn(now-start);
+    }
     bool altitudeFrameBright(double time) const {
-        return alert==Alert::Normal || std::fmod(time-alertStarted+1e-9,2.)<1.;
+        return alert==Alert::Normal || blinkOn(time-alertStarted);
     }
     double target=absent, distance=absent;
     std::array<double,4> faultAt{-1,-1,-1,-1};
     bool flag(int i,double t) const {
-        return faultAt[i]>=0 && (t-faultAt[i]>=9 || std::fmod(t-faultAt[i],.5)<.25);
+        return faultAt[i]>=0 && (t-faultAt[i]>=9 || blinkOn(t-faultAt[i]));
     }
     void alerts(const Frame& f) {
         const bool ok[]={f.p.attOK,f.p.hdgOK,f.p.iasOK,f.p.altOK};
@@ -132,25 +189,44 @@ struct Guidance {
         if(alert!=previous) alertStarted=f.simTime;
         target=f.p.altitude; distance=d;
     }
-    double excessSince=-1;
+    double excessSince=-1, gsExcessSince=-1, locScaleSince=-1, gsScaleSince=-1;
     double lift=-100, airTime=0, previousSpeed=0, accel=0;
     // Zibo HUD-Fix b738.acf: 25 units per kt/s in flight, 26.2 units per degree.
-    // Ground gain is separate; keep accel in m/s² for the rollout deceleration scale.
+    // Ground gain is separate; keep accel in m/s虏 for the rollout deceleration scale.
     double energyRate=0;
     double energyDegrees(bool ground) const {
         return ground ? energyRate*(134./4.02/26.2)
                       : std::clamp(energyRate,-6.,6.)*(25./26.2);
     }
+    double dhAt=-1, minimumAt=-1, fpaUntil=-1, lastFpa=absent;
+    static bool visibleSince(double start,double t) {
+        return start>=0 && (t-start>=5 || blinkOn(t-start));
+    }
     bool pulse=false, showDirector=false;
+    DirectorAxis directorRoll,directorPitch;
+    double directorTime=-1;
     void update(const Frame& f) {
         const auto& s=f.s;
         double t=f.simTime, ra=s.radio_alt_ft;
         if (t<last || t-last>5) *this=Guidance{};
+        const bool descent=!s.on_ground && f.phase!=Phase::Takeoff && !f.goAround;
+        auto crossing=[&](bool below,double& at){if(!below) at=-1;else if(at<0) at=t;};
+        crossing(descent && f.dh>0 && ra>=0 && ra<=f.dh,dhAt);
+        crossing(descent && f.p.altOK && f.mda>0 && s.ind_alt_ft<=f.mda,minimumAt);
+        if(!f.p.trkFpa || !std::isfinite(f.p.selectedFpa)) fpaUntil=-1;
+        else if(std::isfinite(lastFpa) && lastFpa!=f.p.selectedFpa) fpaUntil=t+5;
+        lastFpa=f.p.selectedFpa;
         alerts(f);
         landingBoxes(f);
         bool air=!s.on_ground;
-        if(!air || !f.ls || !(std::abs(f.p.loc)>2)) excessSince=-1;
-        else if(excessSince<0) excessSince=t;
+        crossing(air && f.ls && std::abs(f.p.loc)>2,excessSince);
+        crossing(air && f.ls && std::abs(f.p.gs)>2,gsExcessSince);
+        auto has=[&](const wchar_t* token){return f.fma[0].find(token)!=std::wstring::npos;};
+        const bool cat=ra<=1000 && (has(L"CAT 1")||has(L"CAT1")||has(L"CAT 2")||
+                                    has(L"CAT2")||has(L"CAT 3")||has(L"CAT3"));
+        const bool land=has(L"LAND")||has(L"FLARE");
+        crossing(cat && ra>=15 && (has(L"LOC")||land) && std::abs(f.p.loc)>.25,locScaleSince);
+        crossing(cat && ra>=100 && (has(L"G/S")||land) && std::abs(f.p.gs)>.25,gsScaleSince);
         if(air && !airborne && last>=0) lift=t;
         airTime=air?t-lift:0;
         // Keep the filtered fallback warm even when the native ASI rate is available.
@@ -174,10 +250,22 @@ struct Guidance {
             flare=true;
             flareAt=t;
         }
-        pulse=flare && t-flareAt<3 && std::fmod(t-flareAt,.5)<.25;
-        showDirector=air && f.fd && f.fdValid && (!flare || f.autoland) &&
-            std::abs(s.bank_deg)<45 && s.pitch_deg>-25 && s.pitch_deg<13 &&
-            (t>=flashUntil || std::fmod(flashUntil-t,.5)>.25);
+        pulse=flare && t-flareAt<3 && blinkOn(t-flareAt);
+        // ToLiss publishes relative commands. XP publishes absolute targets.
+        const double roll=std::isfinite(f.p.fdRoll) ? f.p.fdRoll :
+            !f.toliss && std::abs(f.bankOrder)<90 ? std::clamp(f.bankOrder+s.bank_deg,-45.,45.) : absent;
+        const double pitch=std::isfinite(f.p.fdPitch) ? -f.p.fdPitch :
+            !f.toliss && std::abs(f.pitchOrder)<90 ? std::clamp(-f.pitchOrder-s.pitch_deg,-10.,7.5) : absent;
+        const bool active=air && f.fd && f.p.attOK && std::isfinite(roll) && std::isfinite(pitch) && (!flare || f.autoland) &&
+            std::abs(s.bank_deg)<45 && s.pitch_deg>-25 && s.pitch_deg<13;
+        // Keep tracking through the flash cycle. Filter only relative orders.
+        if(active) {
+            const double dt=directorTime<0 || ga!=f.goAround ? -1 : f.time-directorTime;
+            directorRoll.update(roll,dt);
+            directorPitch.update(pitch,dt);
+        }
+        directorTime=active?f.time:-1;
+        showDirector=active && (t>=flashUntil || blinkOn(t-(flashUntil-5)));
         airborne=air; ga=f.goAround; previousRa=ra; last=t;
     }
 };
@@ -194,29 +282,33 @@ struct Runways {
                 { index[r.icao+r.name]=rows.size(); rows.push_back(r); }
         }
     }
+    static bool inRange(const SimState& s,const Runway& r) {
+        if(std::abs(s.lat-r.lat)>.25 || std::abs(wrap180(s.trk_true-r.hdg))>55) return false;
+        auto d=enu(r.lat,r.lon,s.lat,r.lon+wrap180(s.lon-r.lon));
+        return std::hypot(d.x,d.y)<=27000;
+    }
     const Runway* select(const Frame& f) {
         auto& s=f.s;
         double ra=s.radio_alt_ft;
         if (f.airport.empty() || f.runway.empty() || f.declutter || s.on_ground || f.phase!=Phase::Flight ||
             !f.fmsApproach || f.goAround || (!f.ls&&!f.gps) || (!f.ls && !f.ap && !f.fd)
-            || ra<0 || ra>5000 || s.gs_kt<50 || s.vs_fpm>500) {
+            || !(ra>=0 && ra<=5000) || s.gs_kt<50 || s.vs_fpm>500) {
             return nullptr;
         }
-        if (f.ls && f.dh>0) {
-            double cut=f.dh-(f.dh>50?50:f.dh>25?25:0);
-            if (ra<=cut) return nullptr;
-        } else if (f.mda>0 ? s.ind_alt_ft<=f.mda-50 : ra<=(f.ls?30:400)) return nullptr;
+        if (f.dh>0) {
+            if(ra<=f.dh) return nullptr;
+        } else if (f.mda>0) {
+            if(!(s.ind_alt_ft>f.mda)) return nullptr;
+        } else if (ra<=(f.ls?30:400)) return nullptr;
         auto it=index.find(f.airport+f.runway);
         if (it==index.end()) return nullptr;
         auto& r=rows[it->second];
-        auto d=enu(r.lat,r.lon,s.lat,r.lon+wrap180(s.lon-r.lon));
-        if (std::hypot(d.x,d.y)>27000 || std::abs(wrap180(s.trk_true-r.hdg))>55) return nullptr;
-        return &r;
+        return inRange(s,r)?&r:nullptr;
     }
     std::map<std::string,size_t> index;
 };
 
-inline void annunciations(hud::Batch& b,const Frame& f,const Guidance& g) {
+inline void annunciations(hud::Batch& b,hud::Scene& inverse,const Frame& f,const Guidance& g) {
     b.set_xform({});
     if(f.phase==Phase::Taxi) {
         b.text(1000,875,f.taxiReduced?L"D":L"N",24,hud::kMid,true);
@@ -231,15 +323,6 @@ inline void annunciations(hud::Batch& b,const Frame& f,const Guidance& g) {
         return compact?std::min(17.,760./n):std::min(22.,980./n);
     };
     auto rows=f.fma;
-    bool inferredBrake=false;
-    if(landingDisplay(f) && (f.p.brake==1 || f.p.brake==2) &&
-       rows[1].find_first_not_of(L' ')>=8 &&
-       std::none_of(rows.begin(),rows.end(),[](const auto& r){return r.find(L"BRK")!=r.npos;})) {
-        const auto width=std::max({size_t(40),rows[0].size(),rows[1].size(),rows[2].size()});
-        for(auto& line:rows) line.resize(width,L' ');
-        rows[1].replace(0,7,f.p.brake==1?L"BRK LO ":L"BRK MED");
-        inferredBrake=true;
-    }
     const bool takeoff=f.s.on_ground && f.phase==Phase::Takeoff;
     const bool rejected=f.phase==Phase::Rejected;
     if(takeoff || rejected) {
@@ -264,6 +347,21 @@ inline void annunciations(hud::Batch& b,const Frame& f,const Guidance& g) {
             b.line(Polyline{{mid-.31*step,y},{mid+.31*step,y}},3,true);
         }
     };
+    // A locally inferred brake label must never resize the published FMA grid.
+    if(landingDisplay(f) && (f.p.brake==1 || f.p.brake==2) &&
+       rows[1].find_first_not_of(L' ')>=8 &&
+       std::none_of(rows.begin(),rows.end(),[](const auto& r){return r.find(L"BRK")!=r.npos;})) {
+        const auto width=std::max({rows[0].size(),rows[1].size(),rows[2].size()});
+        const size_t columns=width>=8?width:40;
+        const double dx=spacing(columns);
+        const auto idle=rows[0].find(L"THR IDLE");
+        const double centre=640+((idle<8?idle+4.:3.5)-columns*.5)*dx;
+        const std::wstring label=f.p.brake==1?L"BRK LO":L"BRK MED";
+        separator(centre,56,dx);
+        for(size_t i=0;i<label.size();++i)
+            if(label[i]!=L' ') b.text(centre+(double(i)-.5*(label.size()-1))*dx,83,
+                                      std::wstring(1,label[i]),13,hud::kMid,true);
+    }
     for (int row=0;row<3;++row) {
         const auto& line=rows[row];
         if (line.empty()) continue;
@@ -282,7 +380,6 @@ inline void annunciations(hud::Batch& b,const Frame& f,const Guidance& g) {
         const auto modeAt=row==0 && !g.landingMode.empty()?line.find(g.landingMode):line.npos;
         const bool centred=modeAt!=line.npos && modeAt>=8 &&
             line.find_first_not_of(L' ',modeAt+g.landingMode.size())>=line.size()/2+5;
-        if(row==1 && inferredBrake) separator(thrustX,56,dx);
         if(row==0) {
             auto frameMode=[&](const std::wstring& token,double until) {
                 auto at=line.find(token);
@@ -310,7 +407,7 @@ inline void annunciations(hud::Batch& b,const Frame& f,const Guidance& g) {
         if(row==2 && f.p.boxThr && !f.athrArmed) highlight(L"A/THR");
         for (size_t i=0;i<line.size();++i) {
             if (line[i]==L' ') continue;
-            bool armed=(row==1 && inferredBrake && i<7) || (row==1 && i<f.armed.size() && f.armed[i]!=L' ') ||
+            bool armed=(row==1 && i<f.armed.size() && f.armed[i]!=L' ') ||
                        (athr!=line.npos && i>=athr && i<athr+5);
             double x=640+(i-(line.size()-1)*.5)*dx;
             if(centred && i>=modeAt && i<modeAt+g.landingMode.size())
@@ -319,7 +416,13 @@ inline void annunciations(hud::Batch& b,const Frame& f,const Guidance& g) {
                 size_t first=line.find(row==0?L"MAN":L"TOGA");
                 if(i>=first && i<first+3+row) x=thrustX+(double(i-first)-1-.5*row)*dx;
             }
-            b.text(x,48+row*35,std::wstring(1,line[i]),armed?(compact?13:17):std::min(32.,1.46*dx),hud::kMid,true);
+            auto alt=line.find(L"ALT");
+            bool cst=row==1 && armed && f.p.altConstraint && alt!=line.npos && i>=alt && i<alt+3;
+            if(cst) {
+                inverse.has_main=true;inverse.rgb[1]=0;inverse.outline=0;
+                b.fill({{x-dx*.51,65},{x+dx*.51,65},{x+dx*.51,87},{x-dx*.51,87}},true);
+            }
+            (cst?inverse.main:b).text(x,48+row*35,std::wstring(1,line[i]),armed?(compact?13:17):std::min(32.,1.46*dx),hud::kMid,true);
         }
     }
     // DSC-34-SURV-70a-20-30 p.27. Separate only the columns with armed
@@ -339,17 +442,25 @@ inline void annunciations(hud::Batch& b,const Frame& f,const Guidance& g) {
     }
 }
 
+inline Vec2 direction(const SimState&,double,double);
 inline void director(hud::Batch& b,const Frame& f,const Guidance& g,double x,double y) {
 
     if (!g.showDirector) return;
-    // Prefer Airbus command errors when consistent with the standard FD target.
-    // A disagreement must not silently reverse the cue.
-    double roll=std::clamp(f.bankOrder+f.s.bank_deg,-45.,45.);
-    double pitch=std::clamp(-f.pitchOrder-f.s.pitch_deg,-10.,7.5);
-    if(std::abs(f.p.fdRoll-roll)<1.5) roll=f.p.fdRoll;
-    if(std::abs(-f.p.fdPitch-pitch)<1) pitch=-f.p.fdPitch;
+    const double roll=g.directorRoll.value, pitch=g.directorPitch.value;
     double u=x+13*roll, v=y+37*pitch+std::sin(rad(f.s.bank_deg))*13*roll;
     double cx=std::clamp(u,238.,f.ls?940.:1004.), cy=std::clamp(v,153.,975.);
+    if(f.p.trkFpa && f.simTime<g.fpaUntil && std::isfinite(f.p.selectedFpa) &&
+       f.fma[0].find(L"FPA")!=std::wstring::npos) {
+        auto target=direction(f.s,f.s.trk_true,f.p.selectedFpa);
+        if(target.y>150 && target.y<960) {
+            Polyline dot;
+            for(double a:linspace(0,2*kPi,17)) dot.push_back({cx+4*std::cos(a),target.y+4*std::sin(a)});
+            b.fill(dot,true);
+            wchar_t value[16]{};
+            std::swprintf(value,16,L"%.1f\u00b0",f.p.selectedFpa);
+            b.text(cx+19,target.y+8,value,22,hud::kStart,true);
+        }
+    }
     if (cx!=u || cy!=v) {
         bool side=cx!=u;
         for (int i=-2;i<=2;i++) {

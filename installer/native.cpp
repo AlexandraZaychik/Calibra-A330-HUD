@@ -9,11 +9,11 @@
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 namespace {
-constexpr wchar_t title[] = L"Calibra A330-200  ·  HUD";
+constexpr wchar_t title[] = L"Calibra / Laminar A330  ·  HUD v0.2";
 constexpr UINT finished = WM_APP + 1;
-enum ControlId { editId = 100, browseId, installId, restoreId, languageId };
+enum ControlId { editId = 100, browseId, installId, removeId, restoreId, languageId };
 
-HWND window, pathBox, label, browseButton, installButton, restoreButton, languageButton, statusLine;
+HWND supported, window, pathBox, label, browseButton, installButton, removeButton, restoreButton, languageButton, statusLine;
 bool chinese, succeeded;
 std::thread operation;
 std::wstring result;
@@ -32,13 +32,15 @@ std::wstring selectedPath() {
 }
 
 void refresh() {
-    SetWindowTextW(label, tr(L"机模目录（包含 A330-200.acf）", L"Aircraft folder containing A330-200.acf"));
+    SetWindowTextW(supported, tr(L"适用机模", L"Supported aircraft"));
+    SetWindowTextW(label, tr(L"机模目录（包含 .acf 文件）", L"Aircraft folder (containing the .acf file)"));
     SetWindowTextW(browseButton, tr(L"浏览…", L"Browse…"));
-    SetWindowTextW(installButton, tr(L"安装 HUD 模型", L"Install HUD model"));
-    SetWindowTextW(restoreButton, tr(L"恢复备份", L"Restore backup"));
+    SetWindowTextW(installButton, tr(L"添加 HUD 模型", L"Add HUD model"));
+    SetWindowTextW(restoreButton, tr(L"还原备份", L"Restore backup"));
+    SetWindowTextW(removeButton, tr(L"删除 HUD 模型", L"Remove HUD model"));
     SetWindowTextW(languageButton, tr(L"English", L"简体中文"));
-    SetWindowTextW(statusLine, tr(L"请先关闭 X-Plane。插件需单独复制，原文件备份在同目录。",
-        L"Close X-Plane first. Copy the plugin separately. Backups are saved alongside the original files."));
+    SetWindowTextW(statusLine, tr(L"请先关闭 X-Plane。插件需单独复制，移除模型时保留插件。",
+        L"Close X-Plane first. Copy the plugin separately. Removing the model keeps the plugin."));
 }
 
 void browse() {
@@ -51,7 +53,7 @@ void browse() {
     DWORD options = 0;
     dialog->GetOptions(&options);
     dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-    dialog->SetTitle(tr(L"选择 Calibra A330-200 机模目录", L"Select the Calibra A330-200 aircraft folder"));
+    dialog->SetTitle(tr(L"选择 Calibra / Laminar A330 机模目录", L"Select the Calibra / Laminar A330 aircraft folder"));
     dialog->SetOkButtonLabel(tr(L"选择文件夹", L"Select Folder"));
 
     IShellItem* start = nullptr;
@@ -73,25 +75,31 @@ void browse() {
 }
 
 void enableControls(bool enable) {
-    for (auto handle : {pathBox, browseButton, restoreButton, installButton, languageButton}) {
+    for (auto handle : {pathBox, browseButton, removeButton, restoreButton, installButton, languageButton}) {
         EnableWindow(handle, enable);
     }
 }
 
-void startOperation(bool restore) {
+void startOperation(Action action) {
     auto path = selectedPath();
     if (path.empty()) {
         browse();
         return;
     }
+    if (action == Action::Restore && MessageBoxW(window,
+        tr(L"还原将覆盖机模和座舱文件，备份后的修改会丢失。继续吗？",
+           L"Overwrite aircraft and cockpit files? Changes since the backup will be lost."),
+        title, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
     enableControls(false);
-    SetWindowTextW(statusLine, restore ? tr(L"正在恢复备份…", L"Restoring backups…") :
-        tr(L"正在安装 HUD 模型…", L"Installing the HUD model…"));
-    operation = std::thread([path = std::move(path), restore] {
+    SetWindowTextW(statusLine, action == Action::Restore ? tr(L"正在还原备份…", L"Restoring backup…") :
+        action == Action::Remove ? tr(L"正在删除 HUD 模型…", L"Removing HUD model…") :
+        tr(L"正在添加 HUD 模型…", L"Adding HUD model…"));
+    operation = std::thread([path = std::move(path), action] {
         succeeded = false;
         try {
-            applyHud(path, restore, chinese);
-            result = restore ? tr(L"已恢复备份。", L"Backups restored.") :
+            applyHud(path, action, chinese);
+            result = action == Action::Restore ? tr(L"已还原备份。", L"Backup restored.") :
+                action == Action::Remove ? tr(L"已移除 HUD 模型。", L"HUD model removed.") :
                 tr(L"HUD 模型已安装。", L"HUD model installed.");
             succeeded = true;
         } catch (const std::wstring& error) {
@@ -114,8 +122,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         if (!operation.joinable()) {
             switch (LOWORD(wp)) {
             case browseId: browse(); break;
-            case installId: startOperation(false); break;
-            case restoreId: startOperation(true); break;
+            case installId: startOperation(Action::Add); break;
+            case removeId: startOperation(Action::Remove); break;
+            case restoreId: startOperation(Action::Restore); break;
             case languageId: chinese = !chinese; refresh(); break;
             }
         }
@@ -160,7 +169,7 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR, int show) {
     RegisterClassW(&type);
     const auto scale = [](int value) { return MulDiv(value, GetDpiForSystem(), 96); };
     const DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT bounds{0, 0, scale(580), scale(224)};
+    RECT bounds{0, 0, scale(580), scale(312)};
     AdjustWindowRect(&bounds, style, FALSE);
     const int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
     RECT screen{};
@@ -184,12 +193,16 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR, int show) {
         SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         return child;
     };
-    label = control(L"STATIC", 0, 22, 24, 420, 24);
-    pathBox = control(L"EDIT", editId, 22, 64, 420, 32, ES_AUTOHSCROLL);
-    browseButton = control(L"BUTTON", browseId, 452, 63, 106, 34);
-    statusLine = control(L"STATIC", 0, 22, 116, 536, 46);
-    restoreButton = control(L"BUTTON", restoreId, 236, 165, 158, 37);
-    installButton = control(L"BUTTON", installId, 404, 165, 154, 37, BS_DEFPUSHBUTTON);
+    supported = control(L"STATIC", 0, 22, 20, 400, 24);
+    SetWindowTextW(control(L"STATIC", 0, 22, 50, 96, 50), L"LR\r\nCalibra");
+    SetWindowTextW(control(L"STATIC", 0, 120, 50, 280, 50), L"A330-300\r\nA330-200");
+    label = control(L"STATIC", 0, 22, 110, 536, 24);
+    pathBox = control(L"EDIT", editId, 22, 142, 420, 32, ES_AUTOHSCROLL);
+    browseButton = control(L"BUTTON", browseId, 452, 141, 106, 34);
+    statusLine = control(L"STATIC", 0, 22, 190, 536, 58);
+    installButton = control(L"BUTTON", installId, 22, 253, 170, 37, BS_DEFPUSHBUTTON);
+    removeButton = control(L"BUTTON", removeId, 205, 253, 170, 37);
+    restoreButton = control(L"BUTTON", restoreId, 388, 253, 170, 37);
     languageButton = control(L"BUTTON", languageId, 452, 16, 106, 32);
     refresh();
 

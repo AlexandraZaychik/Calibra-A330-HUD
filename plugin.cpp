@@ -13,9 +13,11 @@
 #include <condition_variable>
 #include <thread>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include "avionics.hpp"
+#include "nd_capture.hpp"
 #include "controls.hpp"
 
 #include <cstdio>
@@ -24,8 +26,11 @@ namespace {
 using namespace port;
 Controls controls;
 Avionics avionics;
-constexpr bool calibra=true;
+NdCapture nd;
+bool lr330=false;
+bool calibra=false;
 Runways runways;
+std::filesystem::path simRoot;
 struct StationCache {
     std::wstring id;
     int frequency=0;
@@ -75,11 +80,14 @@ Input inputs[]={
     {"sim/graphics/view/pilots_head_the",&SimState::cam_pitch},
     {"sim/graphics/view/pilots_head_phi",&SimState::cam_roll}
 };
-XPLMDataRef outside,vr,ground,projection,servos;
+XPLMDataRef outside,vr,ground,projection,servos,ap1,ap2;
+double retry=0;
 bool engaged(XPLMDataRef ref) {
     if (!ref) return false;
     return (XPLMGetDataRefTypes(ref)&xplmType_Int) ? XPLMGetDatai(ref)!=0 : XPLMGetDataf(ref)>.5f;
 }
+NdResult lastFas;
+std::string lastFasId;
 bool sample(Frame& f,Collimator& view,int w,int h) {
     if (XPLMGetDatai(viewType)!=1026 || w<100 || h<100 || XPLMGetDatai(outside) || XPLMGetDatai(vr)) return false;
     auto& s=f.s;
@@ -94,16 +102,26 @@ bool sample(Frame& f,Collimator& view,int w,int h) {
     s.cam_ok=s.cam_cockpit=true;
     s.on_ground=XPLMGetDatai(ground);
     f.time=XPLMGetElapsedTime();
-    f.ap=engaged(servos);
+    if (!calibra && f.time>=retry && (!ap1 || !ap2)) {
+        ap1=XPLMFindDataRef("AirbusFBW/AP1Engage");
+        ap2=XPLMFindDataRef("AirbusFBW/AP2Engage");
+        retry=f.time+5;
+    }
+    f.ap=engaged(ap1)||engaged(ap2)||((!ap1||!ap2)&&engaged(servos));
     float m[16]{},aircraft[16]{};
     if (XPLMGetDatavf(projection,m,0,16)!=16 ||
-        XPLMGetDatavf(aircraftMatrix,aircraft,0,16)!=16 || !view.update(aircraft,m,calibra)) return false;
+        XPLMGetDatavf(aircraftMatrix,aircraft,0,16)!=16 || !view.update(aircraft,m,calibra,lr330)) return false;
     f.brightness=controls.brightness;
     f.xwind=controls.xwind>.5f;
     f.declutter=controls.declutter;
     avionics.sample(f);
     static PhaseLogic phases;
     phases.apply(f,controls.declutter);
+    auto fallback=nd.fallback(f,runways);
+    if(calibra && !f.fasId.empty() && f.fasId==lastFasId) {
+        fallback=lastFas;
+        fallback.supplyDestination(f);
+    }
     if(auto r=runways.select(f)) {
         f.geometry=projectApproach(s,*r,stations.find(f,*r),[](double lat,double lon,double alt){
             Vec3 v;
@@ -111,11 +129,19 @@ bool sample(Frame& f,Collimator& view,int w,int h) {
             return v;
         });
     }
+    fallback.apply(f);
     return true;
 }
 
 // Only the simulator thread touches XPLM and GL. Keep at most one pending sample.
+using Clock=std::chrono::steady_clock;
+double seconds() {
+    return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+}
 struct Image {
+    double submitted=0,renderMs=0,queueMs=0;
+    unsigned sources=0;
+    NdResult fas;
     Frame frame;
     std::vector<uint8_t> pixels;
 };
@@ -123,11 +149,14 @@ std::mutex lock;
 std::condition_variable wake;
 bool stopping=false, pending=false, ready=false;
 Frame request;
+double submittedAt=0;
 Image result, front;
 std::thread worker;
 std::atomic_bool failed=false;
 void renderLoop() try {
     Hud hud;
+    NpaCache profiles{simRoot};
+    FasReader fas{simRoot};
     if (!hud.renderer.init_offscreen()) { failed=true; return; }
     Image output;
     for (;;) {
@@ -136,9 +165,16 @@ void renderLoop() try {
             wake.wait(guard,[]{return stopping || pending;});
             if (stopping) return;
             output.frame=request;
+            output.submitted=submittedAt;
             pending=false;
         }
+        const double start=seconds();
+        output.queueMs=(start-output.submitted)*1000;
+        output.fas=fas.update(output.frame,runways);
+        profiles.apply(output.frame);
         if (!hud.render(output.frame,output.pixels)) { failed=true; return; }
+        output.renderMs=(seconds()-start)*1000;
+        output.sources=hud.sources;
         std::lock_guard guard(lock);
         std::swap(output,result);
         ready=true;
@@ -151,7 +187,41 @@ int parentItem,menuItem;
 XPLMWindowID overlay=nullptr;
 double nextLog=0;
 bool visible=true,reported=false,firstFrame=true;
-double lastSubmit=-1,validSince=0;
+RenderCadence cadence;
+double validSince=0;
+struct FrameStats {
+    double start=0,lastDraw=0,maxDrawGap=0,maxAge=0,maxQueue=0,maxRender=0,maxUpload=0;
+    int draws=0,submitted=0,replaced=0,presented=0,stale=0,changes=0;
+    unsigned sources=0,peakSources=0;
+    void record(double now,bool fresh,double uploadMs,bool expired) {
+        if(!draws) {
+            start=now;
+            sources=front.sources;
+        } else maxDrawGap=std::max(maxDrawGap,(now-lastDraw)*1000);
+        lastDraw=now;
+        ++draws;
+        stale+=expired;
+        const double age=(now-front.submitted)*1000;
+        if(age>maxAge) { maxAge=age; peakSources=front.sources; }
+        if(fresh) {
+            presented+=!expired;
+            changes+=sources!=front.sources;
+            sources=front.sources;
+            maxQueue=std::max(maxQueue,front.queueMs);
+            maxRender=std::max(maxRender,front.renderMs);
+            maxUpload=std::max(maxUpload,uploadMs);
+        }
+        // Aggregate on the simulator thread. Avoid per-frame logging and I/O.
+        if(now-start<10) return;
+        char line[384];
+        std::snprintf(line,sizeof line,
+            "[ToLissHUD] Timing %.2fs draws=%d submitted=%d replaced=%d presented=%d stale=%d "
+            "max_ms drawGap=%.2f queue=%.2f render=%.2f upload=%.2f age=%.2f PFDmaskAtMaxAge=%u changes=%d\n",
+            now-start,draws,submitted,replaced,presented,stale,maxDrawGap,maxQueue,maxRender,maxUpload,maxAge,peakSources,changes);
+        XPLMDebugString(line);
+        *this={};
+    }
+} stats;
 int onToggle(XPLMCommandRef,XPLMCommandPhase phase,void*) {
     if (phase==xplm_CommandBegin) {
         visible=!visible;
@@ -204,14 +274,16 @@ void bindImage() {
 
 void draw(XPLMWindowID window,void*) {
     if (failed && !reported) {
-        XPLMDebugString("[CalibraHUD] Offscreen rendering failed. Disable and re-enable the plugin to retry.\n");
+        XPLMDebugString("[ToLissHUD] Offscreen rendering failed. Disable and re-enable the plugin to retry.\n");
         reported=true;
     }
     const double now=XPLMGetElapsedTime();
     controls.animate(now);
     avionics.poll(now);
+    if(!nd.nearby.empty() && !avionics.dest.confirmed.empty()) nd.reset();
     if (!visible || failed || controls.target>0 || controls.stow>.001 || controls.brightness<.01) {
         validSince=now;
+        stats={};
         return;
     }
     int l,t,r,b;
@@ -219,30 +291,45 @@ void draw(XPLMWindowID window,void*) {
     const int w=r-l,h=t-b;
     Frame f;
     Collimator view;
-    if (!sample(f,view,w,h)) { validSince=XPLMGetElapsedTime(); return; }
+    const double tick=seconds();
+    if (!sample(f,view,w,h)) { stats={}; validSince=XPLMGetElapsedTime(); return; }
     {
         std::lock_guard guard(lock);
-        if (f.time-lastSubmit>=1./60) {
+        if (cadence.due(tick)) {
+            ++stats.submitted;
+            stats.replaced+=pending;
+            submittedAt=tick;
             // Redraw glyphs and curves at double density for close-up views.
             double density=.5*w*std::hypot(view.matrix[0][0],view.matrix[0][1],view.matrix[0][2])/Collimator::focal;
             request=f;
             const double threshold=front.frame.width>Collimator::width ? .85 : 1.0;
             view.prepare(request,density>threshold ? 2 : 1);
-            pending=true; lastSubmit=f.time;
+            pending=true;
             wake.notify_one();
         }
-        if (ready) { std::swap(front,result); ready=false; dirty=true; }
+        if (ready) {
+            std::swap(front,result); ready=false; dirty=true;
+            lastFas=front.fas; lastFasId=front.frame.fasId;
+        }
     }
     const auto& old=front.frame;
-    if (front.pixels.empty() || old.time<validSince || f.time-old.time>.25) return;
+    if (front.pixels.empty() || old.time<validSince) return;
+    if (tick-front.submitted>.25) {
+        stats.record(tick,dirty,0,true);
+        dirty=false;
+        return;
+    }
     struct Vertex { Vec2 ndc; double q; };
     std::array<Vertex,16> vertices;
     for (size_t i=0;i<vertices.size();++i) {
         auto& v=vertices[i];
         if (!view.project(view.pane[i].x,view.pane[i].y,v.ndc,&v.q)) return;
     }
-    XPLMSetGraphicsState(0,1,0,0,1,0,0);
+    XPLMSetGraphicsState(0,2,0,0,1,0,0);
+    const bool fresh=dirty;
+    const double uploadStart=seconds();
     bindImage();
+    stats.record(tick,fresh,(seconds()-uploadStart)*1000,false);
     glPushAttrib(GL_COLOR_BUFFER_BIT|GL_CURRENT_BIT|GL_POLYGON_BIT);
     glDisable(GL_CULL_FACE);
     glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
@@ -261,7 +348,7 @@ void draw(XPLMWindowID window,void*) {
         int lit=0;
         for (size_t i=1;i<front.pixels.size();i+=4) lit+=front.pixels[i]>30;
         char line[256];
-        std::snprintf(line,sizeof line,"[CalibraHUD] Flight overlay %dx%d, lit=%d texture=%dx%d mipmap=%d zoomX=%.4f brightness=%.2f age=%.3f yaw=%.2f pitch=%.2f\n",
+        std::snprintf(line,sizeof line,"[ToLissHUD] Flight overlay %dx%d, lit=%d texture=%dx%d mipmap=%d zoomX=%.4f brightness=%.2f age=%.3f yaw=%.2f pitch=%.2f\n",
                       w,h,lit,old.width,old.height,int(mipmap!=nullptr),std::hypot(view.matrix[0][0],view.matrix[0][1],view.matrix[0][2]),old.brightness,now-old.time,f.s.cam_yaw,f.s.cam_pitch);
         XPLMDebugString(line);
         nextLog=now+60;
@@ -289,17 +376,24 @@ bool createOverlay() {
 }
 
 PLUGIN_API int XPluginStart(char* name,char* sig,char* desc) {
-    strcpy_s(name,256,"Calibra HUD");
-    strcpy_s(sig,256,"eyderoe.calibra332hud");
-    strcpy_s(desc,256,"Airbus HUD for Calibra A330-200 / X-Plane 12 (Birdie port)");
-    toggle=XPLMCreateCommand("CalibraHUD/toggle","Toggle Calibra HUD");
-    parentItem=XPLMAppendMenuItem(XPLMFindPluginsMenu(),"Calibra HUD",nullptr,0);
-    menu=XPLMCreateMenu("Calibra HUD",XPLMFindPluginsMenu(),parentItem,nullptr,nullptr);
+    strcpy_s(name,256,"ToLiss HUD");
+    strcpy_s(sig,256,"eyderoe.toliss320hud");
+    strcpy_s(desc,256,"Airbus HUD v0.2 for Laminar A330-300, ToLiss A320 and Calibra A330-200 / X-Plane 12 (Birdie port)");
+    toggle=XPLMCreateCommand("ToLissHUD/toggle","Toggle ToLiss HUD");
+    parentItem=XPLMAppendMenuItem(XPLMFindPluginsMenu(),"ToLiss HUD",nullptr,0);
+    menu=XPLMCreateMenu("ToLiss HUD",XPLMFindPluginsMenu(),parentItem,nullptr,nullptr);
     menuItem=XPLMAppendMenuItemWithCommand(menu,"Show HUD",toggle);
     controls.start(menu);
     char file[2048]{};
     XPLMGetPluginInfo(XPLMGetMyID(),nullptr,file,nullptr,nullptr);
     auto dir=std::filesystem::path(file).parent_path().parent_path();
+    lr330=std::filesystem::exists(dir/"lr-a333.ini");
+    calibra=lr330 || std::filesystem::exists(dir/"calibra-a332.ini");
+    {
+        char root[2048]{};
+        XPLMGetSystemPath(root);
+        simRoot=std::filesystem::u8path(root);
+    }
     runways.load((dir/"runways.txt").string());
     return 1;
 }
@@ -307,13 +401,17 @@ PLUGIN_API int XPluginEnable() {
     for (auto& i:inputs) {
         i.ref=XPLMFindDataRef(i.name);
         if (!i.ref) {
-            XPLMDebugString("[CalibraHUD] Missing dataref: ");
+            XPLMDebugString("[ToLissHUD] Missing dataref: ");
             XPLMDebugString(i.name); XPLMDebugString("\n");
             return 0;
         }
     }
+    lastFas={}; lastFasId.clear();
     avionics={};
-    if(calibra) XPLMDebugString("[CalibraHUD] Calibra A330-200 profile\n");
+    avionics.calibra=calibra;
+    if(lr330) XPLMDebugString("[ToLissHUD] v0.2 Laminar A330-300 profile\n");
+    else if(calibra) XPLMDebugString("[ToLissHUD] Calibra A330-200 profile\n");
+    else XPLMDebugString("[ToLissHUD] v0.2 ToLiss A320 profile\n");
     stations={};
     aircraftMatrix=XPLMFindDataRef("sim/graphics/view/acf_matrix");
     viewType=XPLMFindDataRef("sim/graphics/view/view_type");
@@ -328,17 +426,20 @@ PLUGIN_API int XPluginEnable() {
     firstFrame=true;
     failed=false;
     front={}; result={};
-    lastSubmit=-1;
+    cadence={}; stats={}; retry=0; ap1=ap2=nullptr;
     validSince=nextLog=0;
     if (!createOverlay()) return 0;
     try { worker=std::thread(renderLoop); }
     catch (...) { XPLMDestroyWindow(overlay); overlay=nullptr; return 0; }
+    if(!calibra && !nd.start(simRoot))
+        XPLMDebugString("[ToLissHUD] ND reader unavailable, using runway fallback.\n");
     XPLMRegisterCommandHandler(toggle,onToggle,1,nullptr);
     XPLMCheckMenuItem(menu,menuItem,visible?xplm_Menu_Checked:xplm_Menu_Unchecked);
-    XPLMDebugString("[CalibraHUD] Enabled\n");
+    XPLMDebugString("[ToLissHUD] Enabled\n");
     return 1;
 }
 PLUGIN_API void XPluginDisable() {
+    nd.stop();
     XPLMDestroyWindow(overlay); overlay=nullptr;
     XPLMUnregisterCommandHandler(toggle,onToggle,1,nullptr);
     { std::lock_guard guard(lock); stopping=true; }
@@ -358,7 +459,10 @@ PLUGIN_API void XPluginStop() {
 }
 PLUGIN_API void XPluginReceiveMessage(XPLMPluginID sender,int msg,void* arg) {
     if (sender==XPLM_PLUGIN_XPLANE && ((msg==XPLM_MSG_PLANE_LOADED && !arg) || msg==XPLM_MSG_AIRPORT_LOADED)) {
+        lastFas={}; lastFasId.clear();
         avionics.dest={};
+        avionics.primary=GpsPrimary::Unknown;
+        nd.reset();
         stations={};
     }
 }

@@ -3,6 +3,9 @@ import math
 from pathlib import Path
 import sys
 
+# apt.dat 1200: asphalt and concrete, including XP12 texture variants.
+PAVED_SURFACES = {str(code) for code in (1, 2, *range(20, 39), *range(50, 58))}
+
 def airports(path):
     ident=None
     with path.open('rb') as src:
@@ -20,7 +23,7 @@ def airports(path):
                     elev=float(p[1])*.3048
             elif ident and p[0]=='1302' and len(p)>2:
                 ident=p[2]
-            elif ident and p[0]=='100' and len(p)>=21 and p[2] in ('1','2'):
+            elif ident and p[0]=='100' and len(p)>=21 and p[2] in PAVED_SURFACES:
                 width=float(p[1])
                 for i,j in [(8,17),(17,8)]:
                     lat,lon,disp=map(float,p[i+1:i+4])

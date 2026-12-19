@@ -2,9 +2,106 @@
 #include "hud.hpp"
 #include "projection.hpp"
 #include "mcdu.hpp"
+#include "npa.hpp"
 #include <fstream>
 #include <iostream>
-int main() {
+int main(int argc,char** argv) {
+    // Replay both float-quantized simulator timestamps and a delayed callback.
+    for(int fps:{30,50,59,60,61,72,90,120,144}) {
+        port::RenderCadence cadence;
+        int submitted=0;
+        for(int i=0;i<fps*10;++i)
+            submitted+=cadence.due(float(1800.+double(i)/fps));
+        if(submitted!=10*std::min(fps,60)) return 201;
+        if(!cadence.due(1820.) || cadence.due(1820.001)) return 202;
+    }
+    for(int fps:{30,60,120}) {
+        port::Guidance g;
+        port::Frame f;
+        f.fd=true;
+        f.s.on_ground=false;
+        f.s.radio_alt_ft=500;
+        auto tick=[&] { f.time+=1./fps; f.simTime=f.time; g.update(f); };
+        f.p.fdPitch=2; f.p.fdRoll=-4;
+        for(int i=0;i<fps;++i) {
+            // XP missing at startup, then moving independently of the PFD.
+            if(i) { f.pitchOrder=i%2?10:-10; f.bankOrder=i%2?20:-20; }
+            tick();
+            if(!g.showDirector || g.directorPitch.value!=-2 || g.directorRoll.value!=-4) return 203;
+            auto copy=f;
+            copy.s.pitch_deg=f.pitchOrder; copy.s.bank_deg=f.bankOrder;
+            copy.s.vy_fps=i; copy.s.trk_true=i;
+            copy.p.pitch=3; copy.p.bank=-5; copy.p.vertical=-720;
+            copy.p.drift=4; copy.p.fpa=-3;
+            if(port::applyPfd(copy)!=7 || copy.s.pitch_deg!=-3 || copy.s.bank_deg!=5 ||
+               copy.s.vy_fps!=-12) return 204;
+            auto v=port::pfdVector(copy);
+            auto expected=port::direction(copy.s,copy.s.hdg_true+4,-3);
+            if(!v || v->x!=expected.x || v->y!=expected.y) return 205;
+            copy.p.fpa=port::absent;
+            if(port::pfdVector(copy)) return 206;
+        }
+        {
+            port::TolissInputs inputs;
+            port::Guidance strict;
+            auto raw=f;
+            raw.toliss=true;
+            raw.p.pitch=3; raw.p.bank=-5; raw.p.fpa=-3; raw.p.drift=4; raw.p.vertical=-720;
+            raw.pitchOrder=raw.bankOrder=10;
+            auto sample=[&](double t) {
+                auto frame=raw;
+                frame.time=frame.simTime=t;
+                inputs.update(frame); port::applyPfd(frame); strict.update(frame);
+                return frame;
+            };
+            sample(0);
+            for(int i=1;i<=fps;++i) {
+                raw.p.pitch=3+(i%2?.03:-.03);
+                raw.p.fpa=-3+(i%2?.03:-.03);
+                auto frame=sample(double(i)/fps);
+                if(std::abs(frame.s.pitch_deg+3)>.016 || std::abs(frame.p.fpa+3)>.016) return 216;
+            }
+            raw.p.fdRoll=raw.p.fpa=raw.p.pitch=raw.p.vertical=port::absent;
+            auto held=sample(1.1);
+            if(!strict.showDirector || !port::pfdVector(held) || held.s.vy_fps!=-12) return 217;
+            raw.p.pitch=3;
+            auto lost=sample(1.2);
+            if(strict.showDirector || port::pfdVector(lost) || !lost.p.attOK || lost.s.vy_fps!=0) return 218;
+            raw.p.attOK=false;
+            if(sample(1.21).p.attOK) return 219;
+        }
+        f.p.fdRoll=port::absent; f.bankOrder=6; f.pitchOrder=port::absent;
+        f.time+=1; tick();
+        if(!g.showDirector || g.directorPitch.value!=-2 || g.directorRoll.value!=6) return 210;
+        f.p.fdPitch=port::absent; tick();
+        if(g.showDirector) return 211;
+        f.pitchOrder=f.bankOrder=0; tick();
+        f.pitchOrder=7; f.bankOrder=30; tick();
+        f.pitchOrder=f.bankOrder=0; tick(); tick();
+        if(std::abs(g.directorPitch.value)>.01 || std::abs(g.directorRoll.value)>.01) return 207;
+        f.pitchOrder=3; f.bankOrder=10;
+        for(int i=0;i<fps/5;++i) tick();
+        if(g.directorPitch.value>-2.85 || g.directorRoll.value<9.5) return 208;
+        f.fd=false; tick();
+        f.fd=true; f.pitchOrder=-2; tick();
+        if(!g.showDirector || g.directorPitch.value!=2) return 209;
+    }
+    {
+        port::Frame f;
+        port::Guidance g;
+        f.s.on_ground=true; f.simTime=10.37; g.update(f);
+        f.s.on_ground=false; f.s.radio_alt_ft=500;
+        f.fd=f.ls=true; f.pitchOrder=f.bankOrder=0;
+        f.p.loc=f.p.gs=2.5; f.fma[0]=L"G/S LOC CAT 3";
+        for(double dt:{0.,.999,1.,1.999,2.,3.,4.,5.,5.5}) {
+            f.time=f.simTime=10.61+dt; g.update(f);
+            const bool bright=int(dt)%2==0;
+            if(g.showDirector!=(dt>=5 || bright) || g.locScaleSince<0 || g.gsScaleSince<0 ||
+               g.steadyOrBright(g.locScaleSince,f.simTime)!=bright ||
+               g.steadyOrBright(g.gsScaleSince,f.simTime)!=bright ||
+               g.steadyOrBright(g.gsExcessSince,f.simTime)!=bright) return 215;
+        }
+    }
     struct Mock {
         std::map<std::string,double> inputs;
         double number(std::string key,double fallback) {
@@ -43,6 +140,71 @@ int main() {
         lines[10]=""; poll(); poll();
         if(d.confirmed!="ZUUU02R") return 155;
     }
+    port::Pfd pfd;
+    {
+        Mock source;
+        port::Frame a;
+        a.ls=true;
+        auto angle=[&]{ a.p.read(source); return port::finalFpa(a); };
+        if(angle()!=-3) return 107;
+        source.inputs["AirbusFBW/HDGTRKmode"]=1;
+        if(std::isfinite(angle())) return 108;
+        source.inputs["sim/cockpit2/autopilot/fpa"]=-3.6;
+        if(angle()!=-3.6) return 109;
+        source.inputs["toliss_airbus/pfdoutputs/general/ils_slope"]=3.2;
+        if(angle()!=-3.2) return 110;
+        a.ls=false;
+        if(angle()!=-3.6) return 111;
+    }
+    pfd.read(mock);
+    if(std::isfinite(pfd.loc)||std::isfinite(pfd.speed)||!pfd.attOK) return 41;
+    mock.inputs={{"AirbusFBW/LOConCapt",1},{"AirbusFBW/LOCvalCapt",0},
+        {"AirbusFBW/ILS1IDValid",1},{"toliss_airbus/pfdoutputs/general/ils_frequency",11030},
+        {"toliss_airbus/pfdoutputs/general/VLS_value",132}};
+    pfd.read(mock);
+    if(pfd.loc!=0||pfd.ident!=L"IABC"||pfd.freq!=110.3||pfd.vls!=132) return 42;
+    mock.inputs["AirbusFBW/LOConCapt"]=0;
+    pfd.read(mock);
+    if(std::isfinite(pfd.loc)) return 43;
+    std::cout<<"PFD absent, valid zero, late binding and signal loss OK\n";
+    mock.inputs["AirbusFBW/MetricAlt"]=1;
+    mock.inputs["AirbusFBW/ALTCapt_M"]=2050;
+    mock.inputs["AirbusFBW/FCUALT_M"]=1500;
+    mock.inputs["toliss_airbus/pfdoutputs/general/ap_altitude_reference"]=4900;
+    mock.inputs["toliss_airbus/pfdoutputs/general/ap_alt_target_value"]=4900;
+    pfd.read(mock);
+    if(!pfd.metric || pfd.currentM!=2050 || pfd.targetM!=1500) return 74;
+    mock.inputs["AirbusFBW/ALTisCstr"]=1;
+    mock.inputs["toliss_airbus/pfdoutputs/general/ap_alt_target_value"]=6000;
+    pfd.read(mock);
+    if(!pfd.altConstraint || std::isfinite(pfd.targetM) ||
+       port::metricDigits(pfd.targetM,pfd.altitude)!=L"01830") return 75;
+    mock.inputs["AirbusFBW/MetricAlt"]=0;
+    pfd.read(mock);
+    if(pfd.metric || std::isfinite(pfd.currentM)) return 76;
+    if(!port::needle(port::absent,true).empty()||port::needle(0,false).size()!=5||
+       port::needle(-2.1,true).size()!=3||port::needle(3,false).size()!=3) return 44;
+    for(bool vertical:{false,true}) for(double dots:{-2.1,2.1}) {
+        auto half=port::needle(dots,vertical);
+        auto axis=[&](auto q){return vertical?q.y:q.x;};
+        if(half.size()!=3 || (axis(half[1])-axis(half[0]))*dots<=0 ||
+           axis(half[0])!=axis(half[2])) return 183;
+    }
+    if(!port::Guidance::visibleSince(10,10) || !port::Guidance::visibleSince(10,10.999) || port::Guidance::visibleSince(10,11) ||
+        !port::Guidance::visibleSince(10,15.4) || port::Guidance::visibleSince(-1,20)) return 184;
+    mock.inputs["sim/cockpit/radios/nav1_freq_hz"]=11030;
+    mock.inputs["sim/cockpit2/radios/indicators/nav1_display_vertical"]=1;
+    mock.inputs["sim/cockpit2/radios/indicators/nav1_vdef_dots_pilot"]=-1.2;
+    mock.inputs["AirbusFBW/NPAScalesCapt"]=1;
+    mock.inputs["AirbusFBW/NPAValid"]=1;
+    mock.inputs["sim/cockpit/radios/gps_fromto"]=1;
+    mock.inputs["sim/cockpit2/radios/indicators/gps_hdef_dots_pilot"]=.6;
+    pfd.read(mock);
+    if(pfd.gs!=-1.2||pfd.ldev!=.6||std::isfinite(pfd.vdev)) return 56;
+    mock.inputs["sim/cockpit/radios/nav1_freq_hz"]=11110;
+    mock.inputs["AirbusFBW/NPAValid"]=0;
+    pfd.read(mock);
+    if(std::isfinite(pfd.gs)||std::isfinite(pfd.ldev)) return 57;
     port::PhaseLogic phases;
     port::Frame test;
     auto phase=[&](bool ground,double ra,int selection,const wchar_t* mode){
@@ -89,7 +251,7 @@ int main() {
        g.altitudeFrameBright(start+1.) || g.altitudeFrameBright(start+1.999) ||
        !g.altitudeFrameBright(start+2.)) return 120;
     test.p.altOK=false; g.alerts(test);
-    if(!g.flag(3,test.simTime)||g.flag(3,test.simTime+.32)||!g.flag(3,test.simTime+9.32)) return 55;
+    if(!g.flag(3,test.simTime)||g.flag(3,test.simTime+1.32)||!g.flag(3,test.simTime+9.32)) return 55;
     std::cout<<"Altitude alert sequence and 9 second flag timeout OK\n";
     test.p.loc=2.5; test.ls=true;
     g.update(test);
@@ -99,7 +261,7 @@ int main() {
     if(g.excessSince>=0) return 59;
     port::Hud hud;
     if (!hud.renderer.init_offscreen()) return 1;
-    // Off-axis projection fixture.
+    // Parked A320, off-axis cockpit view captured from XP12. Exercise the actual pane clip.
     {
         port::Frame f;
         f.width=1359; f.height=841; f.time=1; f.brightness=.55;
@@ -140,10 +302,14 @@ int main() {
         const float straight[]={1,0,0,0,0,1,0,0,0,0,1,0,.6073f,-2.031f,13.684f,1};
         if (!view.update(straight,p) || !view.project(640,329.143,movedRay) ||
             std::hypot(movedRay.x,movedRay.y)>1e-8) return 26;
+        // Both default captain eyes must see the same clear opening inside the frame.
+        const float a320[]={1,0,0,0,0,1,0,0,0,0,1,0,1.65f*.3048f,-6.56f*.3048f,44.79f*.3048f,1};
         const float a332[]={1,0,0,0,0,1,0,0,0,0,1,0,1.61f*.3048f,-6.50f*.3048f,81.374f*.3048f,1};
-        if(!view.update(a332,p,true)) return 154;
+        if(!view.update(a320,p)) return 153;
         const auto rim=view.pane;
+        if(!view.update(a332,p,true)) return 154;
         for(size_t j=0;j<rim.size();++j) {
+            if(std::hypot(rim[j].x-view.pane[j].x,rim[j].y-view.pane[j].y)>.02) return 155;
             auto a=rim[j],b=rim[(j+1)%rim.size()];
             for(auto pt:rim)
                 if((b.x-a.x)*(pt.y-a.y)-(b.y-a.y)*(pt.x-a.x)>1e-6) return 156;
@@ -214,6 +380,39 @@ int main() {
                 if(count<20*scale*scale) return 72;
             }
         }
+        // VMAX 20 kt above IAS: solid end, hollow cells and unbroken sides.
+        f.phase=port::Phase::Flight; f.s.on_ground=false; f.xwind=false;
+        f.s.ias_kt=165; f.p.vmax=185; f.p.iasOK=true;
+        for(int scale:{1,2}) {
+            port::Collimator{}.prepare(f,scale);
+            if(!parked.render(f,pixels)) return 220;
+            auto green=[&](int x,int y){return pixels[4*(y*scale*f.width+x*scale)+1];};
+            for(int y=331;y<425;++y) if(green(152,y)<80) return 221;
+            if(green(147,420)<120 || green(147,410)>70 || green(147,430)>70) return 222;
+        }
+        f.s.on_ground=true;
+        // Short ToLiss rows used to grow from 37 to 40 cells on BRK MED.
+        f.phase=port::Phase::Rollout;
+        f.fma={L"THR IDLE      ROLL OUT  CAT 3   AP1+2",
+               L"                        DUAL    1FD2",L"                                A/THR"};
+        for(auto& line:f.fma) line.resize(37,L' ');
+        for(int scale:{1,2}) {
+            port::Collimator{}.prepare(f,scale);
+            std::vector<uint8_t> reference;
+            for(int brake:{0,2,1,0}) {
+                f.p.brake=brake;
+                if(!parked.render(f,pixels)) return 212;
+                if(reference.empty()) { reference=pixels; continue; }
+                int changed=0;
+                for(int y=0;y<125*scale;++y) for(int x=0;x<f.width;++x) {
+                    const auto k=(y*f.width+x)*4+1;
+                    if(reference[k]==pixels[k]) continue;
+                    if(y<53*scale || y>90*scale || x<320*scale || x>470*scale) return 213;
+                    ++changed;
+                }
+                if(brake?changed<50:changed!=0) return 214;
+            }
+        }
     }
     port::Destination dest;
     port::Screen page{"F-PLN","FROM","DEST   DIST","ZUCK02L 1430"};
@@ -229,7 +428,82 @@ int main() {
     dest.observe(page,{});
     if (!dest.confirmed.empty()) return 13;
     port::Runways runways; runways.load("runways.txt");
+    // ZUCK R02L. Keep the offline test independent of installed nav cycles.
+    const std::string threshold="RWY:RW02L,-0019,      ,01351, ,IWX ,2,   ;\n";
+    const std::string finalLeg="APPCH:030,R,R02L, ,RW02L,ZU,P,C,EY M, ,302,TF, , , , , ,      ,    ,    ,    ,    , ,01401,     ,     , ,   ,-300,   , , , , , ,B,J,S;\n";
+    auto profile=[](const std::string& text) {
+        std::istringstream input(text);
+        return port::npaTouchdown(input,"02L");
+    };
+    double touchdown=profile(finalLeg+threshold);
+    {
+        using namespace port;
+        auto other=finalLeg;
+        other.replace(other.find("-300"),4,"-320");
+        if(!(touchdown>290 && touchdown<291) || std::isfinite(profile(threshold+finalLeg+other)) ||
+           std::isfinite(profile(finalLeg)) || std::isfinite(profile(threshold))) return 160;
+        if(argc>1) {
+            Frame probe;
+            probe.airport="ZUCK"; probe.runway="02L"; probe.gps=probe.p.npa=true;
+            probe.geometry=ApproachGeometry{runways.rows.at(runways.index.at("ZUCK02L"))};
+            NpaCache cache{argv[1]};
+            cache.apply(probe);
+            if(probe.npaTouchdownM!=touchdown) return 161;
+            std::cout<<"Installed ZUCK 02L touchdown: "<<probe.npaTouchdownM<<" m\n";
+        }
+        auto lost=gpsMessage("GPS PRIMARY LOST"),ok=gpsMessage("GPS PRIMARY"),unknown=GpsPrimary::Unknown;
+        if(lost!=GpsPrimary::Lost || ok!=GpsPrimary::Available || gpsStatus(ok,lost,ok)!=lost ||
+           gpsStatus(lost,unknown,unknown)!=lost || gpsStatus(lost,ok,unknown)!=ok) return 162;
+    }
     // Offline spherical XP stand-in. ZUUU 02L, IZW, sampled on final.
+    for(int fps:{30,60,120}) {
+        using namespace port;
+        ApproachStabilizer filter;
+        Frame source;
+        source.toliss=true;
+        source.s.on_ground=false;
+        source.s.gs_kt=70*3600./1852.;
+        source.s.trk_true=0;
+        source.geometry=ApproachGeometry{};
+        auto& geo=*source.geometry;
+        geo.runway.length=3000;
+        geo.runway.name="36";
+        double peak=0,beamPeak=0,rawPeak=0,rawBeamPeak=0;
+        for(double sign:{1.,-1.}) for(int i=0;i<=fps*2;++i) {
+            source.simTime=double(i)/fps;
+            double noise=i==0?0:i%2?1:-1;
+            source.s.hdg_true=pymod(noise*.05,360.);
+            double range=2500-70*source.simTime;
+            geo.centre={sign*.15*noise,range};
+            auto rawX=[&](double d) {
+                return std::abs(direction(source.s,deg(std::atan2(geo.centre.x,d)),0).x-640);
+            };
+            rawPeak=std::max(rawPeak,rawX(range-1500));
+            rawBeamPeak=std::max(rawBeamPeak,rawX(200));
+            geo.station=geo.centre+Vec2{0,1700};
+            auto f=source;
+            const double turn=filter.update(f,&f.geometry->runway);
+            auto& out=*f.geometry;
+            const double a=rad(out.runway.hdg);
+            auto threshold=out.centre-1500.*Vec2{std::sin(a),std::cos(a)};
+            double az=deg(std::atan2(threshold.x,threshold.y));
+            const double beam=axisRight(*out.station,{},turn);
+            peak=std::max(peak,std::abs(direction(f.s,az,0).x-640));
+            beamPeak=std::max(beamPeak,std::abs(direction(f.s,turn+deg(std::atan2(beam,200.)),0).x-640));
+            if(std::abs(out.centre.x*std::sin(a)+out.centre.y*std::cos(a)-range)>1e-6 ||
+               std::abs(beam-axisRight(out.centre,{},out.runway.hdg))>1e-6) return 223;
+        }
+        std::cout<<"Runway jitter "<<fps<<" fps: threshold "<<rawPeak<<" -> "<<peak<<" px, LOC "<<rawBeamPeak<<" -> "<<beamPeak<<" px max\n";
+        if(peak>.6 || beamPeak>.9) return 224;
+        geo.runway.name="36R"; geo.centre={1.,2300.};
+        source.s.hdg_true=0; source.s.trk_true=90; source.s.gs_kt=2*3600./1852.;
+        for(int i=0;i<fps;++i) {
+            auto f=source; f.simTime+=double(i)/fps;
+            f.geometry->centre.x-=2.*i/fps;
+            filter.update(f,&f.geometry->runway);
+            if(std::abs(f.geometry->centre.x-(1.-2.*i/fps))>1e-6) return 225;
+        }
+    }
     auto world=[](double lat,double lon,double alt){
         using namespace birdie;
         double a=rad(lat),b=rad(lon);
@@ -248,6 +522,10 @@ int main() {
         std::cout<<"ZUUU 02L: LOC "<<lateral<<" m, runway centre "<<centre<<" m\n";
         if(std::abs(lateral-centre)>5 || std::abs(lateral)>6) return 116;
         if(std::abs(axisRight({50,5000},{2,0,0},0)-48)>.001) return 117;
+        for(double delta:{-12.,0.,7.}) {
+            const double d=locThresholdDistance(1900,48,delta);
+            if(std::abs(d*std::cos(rad(delta))-48*std::sin(rad(delta))-1900)>1e-6) return 177;
+        }
         if(projectApproach(aircraft,r,Localizer{31.,104.},world).station) return 118;
     }
     port::Frame f;
@@ -259,7 +537,7 @@ int main() {
     s.ias_kt=143; s.gs_kt=139; s.vy_fps=-10.24; s.vs_fpm=-614;
     s.ind_alt_ft=s.alt_ft=1340; s.agl_ft=s.radio_alt_ft=470;
     s.baro_mb=1013; s.wind_dir=255; s.wind_kt=11;
-    f.gear=f.fd=f.fdValid=f.ls=true;
+    f.gear=f.fd=f.ls=true;
     f.fmsApproach=true;
     f.pitchOrder=3.5; f.bankOrder=4;
     f.dh=200;
@@ -272,7 +550,7 @@ int main() {
     if(speedTrendVisible(false,2) || !speedTrendVisible(false,-2.1) ||
        !speedTrendVisible(true,1) || speedTrendVisible(true,-.99)) return 19;
     std::vector<uint8_t> cruiseD2, landingD2;
-    for (int i=0;i<63;++i) {
+    for (int i=0;i<74;++i) {
         if(i>=6) f=baseline;
         f.p.loc=i==2?-2.6:.45; f.p.gs=i==2?2.4:-.38;
         s.gs_kt=i==1?142:139;
@@ -354,12 +632,75 @@ int main() {
         }
         if(i==12) { f.p.iasOK=f.p.attOK=f.p.hdgOK=f.p.altOK=false; f.ls=false; }
         if(i==13) {f.p.flap=0;f.p.gd=162;f.p.vfe=174;f.p.stdBaro=true;}
-        if(i==14) {
-            f.ls=false; f.gps=true; f.p.npa=true; f.p.vdev=.5; f.p.ldev=-.8;
-            f.fma[0]=L"SPEED    FINAL APP                  AP1  ";
-            f.ap=true; f.p.boxAP=f.p.boxFD=f.p.boxThr=true;
-            f.p.pitch=2.51; f.p.bank=.05; f.p.fpa=-2.5; f.p.drift=2;
-            f.p.fdPitch=1; f.p.fdRoll=4;
+        if(i==14 || i==26) {
+            using namespace port;
+            hud.guidance={};
+            Collimator{}.prepare(f);
+            f.glass.clear();
+            f.airport="ZUCK"; f.runway="02L";
+            const auto& r=runways.rows.at(runways.index.at("ZUCK02L"));
+            const double distance=r.length*.5+2750;
+            auto pos=offset_latlon(r.lat,r.lon,-distance*std::sin(rad(r.hdg)),-distance*std::cos(rad(r.hdg)));
+            s.lat=pos.x; s.lon=pos.y;
+            s.hdg_true=r.hdg-1.6; s.hdg_mag=17; s.trk_true=r.hdg-1;
+            s.radio_alt_ft=525; s.ind_alt_ft=s.alt_ft=r.alt_m/.3048+s.radio_alt_ft;
+            s.pitch_deg=-1; f.pitchOrder=1.3; f.bankOrder=0;
+            f.ls=false; f.ap=f.fd=true;
+            f.p.loc=f.p.gs=f.p.course=f.p.slope=f.p.freq=f.p.dme=absent;
+            f.p.ident.clear();
+            // Source the needles through the same validity checks as the
+            // plugin. Manual flight must not inherit FINAL APP from case 14.
+            Mock npaSource;
+            npaSource.inputs={{"AirbusFBW/NPAScalesCapt",1},{"AirbusFBW/NPAValid",1},
+                {"sim/cockpit/radios/gps_fromto",1},{"sim/cockpit/radios/gps_has_glideslope",1},
+                {"sim/cockpit2/radios/indicators/gps_hdef_dots_pilot",-.8},
+                {"sim/cockpit/radios/gps_vdef_dot",.5}};
+            Pfd sampled;
+            sampled.read(npaSource);
+            f.p.npa=sampled.npa; f.p.npaValid=sampled.npaValid;
+            f.p.ldev=sampled.ldev; f.p.vdev=sampled.vdev;
+            if(f.p.ldev!=-.8 || f.p.vdev!=.5) return 177;
+            if(i==26) {
+                f.ap=f.fd=false;
+                f.fma={L"SPEED",L"",L"                         RADIO 200 A/THR "};
+                f.armed.clear();
+                setNpaGuidance(f,"SPEED",GpsPrimary::Unknown);
+            } else {
+                f.fma={L"SPEED    FINAL APP                  AP1  ",L"                                   1 FD 2",L"                         RADIO 200 A/THR "};
+                f.armed.clear();
+                setNpaGuidance(f,"SPEED    FINAL APP    AP1",GpsPrimary::Unknown);
+                if(!f.p.npa || runways.select(f)!=&r) return 163;
+                auto check=[&](double radio,double baro,double dh,double mda) {
+                    auto q=f; q.s.radio_alt_ft=radio; q.s.ind_alt_ft=baro; q.dh=dh; q.mda=mda;
+                    return runways.select(q)!=nullptr;
+                };
+                if(!check(201,1510,200,0) || check(200,1500,200,0) ||
+                   !check(300,1801,0,1800) || check(600,1800,0,1800) ||
+                   !check(401,1900,0,0) || check(400,1900,0,0)) return 164;
+                auto q=f;
+                setNpaGuidance(q,"FINAL APP",GpsPrimary::Lost);
+                if(runways.select(q)) return 165;
+                q.p.npaValid=false;
+                setNpaGuidance(q,"NAV",GpsPrimary::Unknown);
+                if(runways.select(q)) return 166;
+                setNpaGuidance(q,"FINAL    APP",GpsPrimary::Unknown);
+                if(!runways.select(q)) return 173;
+                q.declutter=1;
+                if(runways.select(q)) return 174;
+                q.declutter=0; q.goAround=true;
+                if(runways.select(q)) return 175;
+                q.goAround=false;
+                q.p.npaValid=true;
+                setNpaGuidance(q,"NAV",GpsPrimary::Unknown);
+                q.ap=false;
+                if(!runways.select(q)) return 167;
+                q.fd=false;
+                if(runways.select(q)) return 168;
+                q.ap=true;
+                if(!runways.select(q)) return 169;
+                q.fmsApproach=false;
+                if(runways.select(q)) return 170;
+            }
         }
         if(i==15) { f.p.flap=.25; f.p.vs=162; f.p.vfe=174; }
         if(i==16) { f.p.flap=.5; f.p.vf=159; f.p.vfe=174; f.p.altitude=1640; }
@@ -392,10 +733,6 @@ int main() {
             f.fma={L"MAN BRK",L"",L""}; f.armed.clear();
             auto prior=f; prior.simTime-=.5; prior.s.gs_kt+=4;
             hud.guidance.update(prior);
-        }
-        if(i==26) {
-            f.ls=f.fd=f.ap=false; f.gps=f.p.npa=true;
-            f.p.vdev=.4; f.p.ldev=-.7;
         }
         if(i==27) { f.goAround=true; s.vs_fpm=1500; s.vy_fps=25; s.radio_alt_ft=25;
             f.fma={L"MAN TOGA  SRS     GA TRK",L"",L""}; f.armed.clear(); }
@@ -480,7 +817,7 @@ int main() {
             cruise.apply(f,selection);
             if(f.declutter!=selection || f.xwind!=(i==44 || i==46)) return 124;
         }
-        if(i>=49) {
+        if(i>=49 && i<63) {
             // IZW final and touchdown. Each X-WIND pair shares aircraft state.
             const bool roll=i>=61, flare=i>=55 && !roll;
             hud.guidance={};
@@ -489,6 +826,11 @@ int main() {
             const auto& r=runways.rows.at(runways.index.at("ZUUU02L"));
             f.airport="ZUUU"; f.runway="02L";
             f.dh=0; f.mda=1820; f.ap=f.fd=f.autoland=true;
+            if(roll) {
+                f.p.spoilers=true;
+                f.p.reversers[0]=i==61?port::Pfd::Reverse::Transit:port::Pfd::Reverse::Deployed;
+                f.p.reversers[1]=i==61?port::Pfd::Reverse::Failed:port::Pfd::Reverse::Deployed;
+            }
             f.p.brake=1; f.p.yaw=.015; f.bankOrder=0;
             f.p.ident=L"IZW"; f.p.freq=111.10; f.p.slope=3;
             f.p.course=24; f.p.dme=roll?.4:flare?.1:3.2;
@@ -524,12 +866,108 @@ int main() {
                 hud.guidance.update(prior);
             }
         }
+        if(i>=63 && i<=70) {
+            hud.guidance={};
+            port::Collimator{}.prepare(f);
+            f.glass.clear();
+            f.p.altitude=i==65?6000:i==66?4600:4900;
+            s.ind_alt_ft=s.alt_ft=4850;
+            f.p.metric=i==63;
+            f.p.altManaged=i!=64;
+            f.p.altConstraint=i==66;
+            if(i==66) {f.fma[1]=f.armed=L"         ALT";f.p.marker=L"MM";}
+            if(i==67) {f.p.gs=f.p.loc=port::absent;f.mda=4900;f.dh=0;}
+            if(i==68) {f.ls=false;f.p.npa=true;f.p.ldev=3;f.p.vdev=-3;f.p.headingTarget=315;}
+            if(i==70) {
+                f.ls=false;f.gps=false;f.p.trkFpa=true;
+                f.fma[0]=L"SPEED    FPA      TRK";
+                f.p.selectedFpa=-3.2;
+                auto prior=f;prior.p.selectedFpa=-3.;prior.simTime-=.1;
+                hud.guidance.update(prior);
+            }
+            if(i==69) {s.ind_alt_ft=-200;f.p.altitude=2000;f.p.profile=1000;}
+        }
         f.geometry.reset();
         if(auto r=runways.select(f)){
             f.geometry=port::projectApproach(s,*r,{},world);
-            f.geometry->station=f.geometry->centre;
+            if(f.ls) f.geometry->station=f.geometry->centre;
+            else if(i==14) f.npaTouchdownM=touchdown;
+        }
+        if(i>=71) {
+            // CSN 24508 fig 135: wings level, 80 ft, runway subtends 5.7 degrees.
+            port::Collimator{}.prepare(f); f.glass.clear();
+            hud.guidance={};
+            f.fd=f.ap=false;f.dh=0;f.mda=0;
+            f.armed.clear();f.fma={};
+            s.pitch_deg=-2.5;s.hdg_mag=317;s.trk_true=s.hdg_true=317;
+            s.radio_alt_ft=s.agl_ft=s.alt_ft=s.ind_alt_ft=80;
+            s.vy_fps=-s.gs_kt*1.68781*std::tan(birdie::rad(.9)); s.vs_fpm=s.vy_fps*60;
+            f.p.speed=s.ias_kt; f.p.slope=3; f.p.course=317;
+            f.p.gs=i==71?-1.45:i==72?0:.55; f.p.loc=0;
+            birdie::Runway r; r.hdg=317; r.width=38; r.length=3000;
+            double d=r.length*.5+376;
+            birdie::Vec2 centre{d*std::sin(birdie::rad(r.hdg)),d*std::cos(birdie::rad(r.hdg))};
+            f.geometry=port::ApproachGeometry{r,centre,centre};
         }
         if (!hud.render(f,pixels)) { std::wcerr << hud.renderer.error(); return 2; }
+        if(i==70 && (!port::showFinalFpa(f,hud.guidance) || hud.guidance.fpaUntil<=f.simTime)) return 188;
+        if(i==3) {
+            // Fixed camera. Compare only the approach region with individual cues removed.
+            auto sample=f;
+            sample.geometry->station.reset();
+            std::vector<uint8_t> noAxis,noBars,withBars;
+            if(!hud.render(sample,noAxis)) return 178;
+            auto changed=[&](const auto& a,const auto& b,int x0,int x1,int y0,int y1) {
+                int count=0;
+                for(int y=y0;y<y1;y++) for(int x=x0;x<x1;x++) {
+                    int k=4*(y*f.width+x)+1;
+                    if(a[k]>b[k]+60) ++count;
+                }
+                return count;
+            };
+            if(changed(pixels,noAxis,632,648,339,380)>0 ||
+               changed(pixels,noAxis,624,650,405,470)<35) return 179;
+            sample.p.gs=port::absent;
+            if(!hud.render(sample,noBars)) return 180;
+            // Stay on the pavement at this range. Larger positive errors fall short.
+            for(double dots:{-.65,0.,.25}) {
+                sample.p.gs=dots;
+                if(!hud.render(sample,withBars)) return 181;
+                const int y=int(std::lround(373.5+17.7*dots));
+                // At this range the left/right limits are about 9-14 px
+                // from centre. Check both inward strokes and both clear margins.
+                if(!changed(withBars,noBars,624,637,y-2,y+3) ||
+                   !changed(withBars,noBars,641,656,y-2,y+3) ||
+                   changed(withBars,noBars,620,658,y-2,y+3)<12 ||
+                   changed(withBars,noBars,604,620,y-2,y+3) ||
+                   changed(withBars,noBars,658,676,y-2,y+3)) return 182;
+            }
+            std::cout<<"LOC ends at threshold, G/S bars above, aligned and below LS OK\n";
+        }
+        if(i==14 || i==26) {
+            if(bool(f.geometry)!=(i==14) || port::showFinalFpa(f,hud.guidance)!=(i==26)) return 171;
+            if(i==14) {
+                auto outline=f; outline.npaTouchdownM=port::absent;
+                auto none=outline; none.geometry.reset();
+                std::vector<uint8_t> outlinePixels,nonePixels;
+                if(!hud.render(outline,outlinePixels) || !hud.render(none,nonePixels) ||
+                   pixels==outlinePixels || outlinePixels==nonePixels) return 172;
+                // Both touchdown bars and the runway outline must appear near
+                // the projected threshold, independently of FMA/filter changes.
+                auto changes=[&](const auto& a,const auto& b,int left,int right) {
+                    int brighter=0;
+                    for(int y=410;y<500;++y) for(int x=left;x<right;++x) {
+                        int k=4*(y*f.width+x)+1;
+                        if(a[k]>b[k]+60) ++brighter;
+                    }
+                    return brighter;
+                };
+                if(changes(pixels,outlinePixels,655,696)<12 ||
+                   changes(pixels,outlinePixels,696,735)<12 ||
+                   changes(outlinePixels,nonePixels,655,735)<80) return 176;
+                std::cout<<"NPA runway, touchdown, GPS loss and minima OK\n";
+            }
+        }
         if((i==37 || i==38) && (hud.guidance.alert!=Alert::Pulse ||
            hud.guidance.altitudeFrameBright(f.simTime)!=(i==37))) return 119;
         if(i>=29 && i<=32) {
@@ -550,6 +988,31 @@ int main() {
                     if(pixels[(y*1280+x)*4+1]>100) ++count;
                 return count;
             };
+            if(i>=71) {
+                // CSN 24508: final FPA fixed, touchdown ticks travel along
+                // the runway edges, and the LOC line starts at the threshold.
+                const int barY=i==71?484:i==72?531:549;
+                const int half=i==71?49:i==72?86:100;
+                for(int side:{-1,1}) {
+                    int x=640+side*half;
+                    const int inside=x-side*12,outside=x+side*11;
+                    if(lit(inside-8,barY-3,inside+8,barY+4)<31) return 189;
+                    if(i!=72 && lit(outside-5,barY-2,outside+5,barY+3)) return 192;
+                }
+                if(lit(480,528,539,534)<90 || lit(741,528,800,534)<90) return 190;
+                if(lit(637,542,643,553) || lit(637,564,643,729)<250 ||
+                   lit(637,810,643,820) || lit(634,447,646,459)) return 191;
+            }
+            if(i==63 || i==64) {
+                auto without=f;without.p.altitude=port::absent;
+                std::vector<uint8_t> plain;
+                if(!hud.render(without,plain)) return 185;
+                for(int y=450;y<554;++y) for(int x=975;x<1024;++x) {
+                    int k=4*(y*1280+x)+1;
+                    if(plain[k]!=pixels[k]) return 186;
+                }
+                if(lit(1028,465,1043,523)<(i==63?350:60)) return 187;
+            }
             if(i>=43 && i<49) {
                 if(i==47) cruiseD2=pixels;
                 if(i==48 && cruiseD2!=pixels) return 125;
@@ -560,7 +1023,7 @@ int main() {
                 if(i<47 && lit(1180,f.xwind?312:505,1222,f.xwind?323:516)<45) return 130;
                 if(i<47 && !f.xwind && lit(65,418,128,423)>0) return 131;
             }
-            if(i>=49) {
+            if(i>=49 && i<63) {
                 const bool roll=i>=61, flare=i>=55 && !roll;
                 const int mode=roll?0:((i-49)%6)/2;
                 const bool xw=!roll && mode!=2 && i%2==0;

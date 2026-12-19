@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <algorithm>
+#include <charconv>
 #include <array>
 #include <fstream>
 #include <optional>
@@ -16,7 +17,7 @@ namespace fs = std::filesystem;
 using File = std::optional<std::string>;
 
 const fs::path acfPath = L"A330-200.acf";
-const fs::path cockpitPath = L"objects/cockpit/A330_cockpit.obj";
+
 const std::array assets = {
     L"objects/CalibraHUD.obj", L"objects/CalibraHUDGlass.obj",
     L"objects/CalibraHUD.png", L"objects/CalibraHUD_LIT.png",
@@ -29,6 +30,19 @@ std::string_view resource(unsigned id) {
     const auto data = static_cast<const char*>(LockResource(LoadResource(nullptr, entry)));
     if (!data) throw std::runtime_error("HUD resource");
     return {data, SizeofResource(nullptr, entry)};
+}
+
+// Keep original resources for exact matching of older installations.
+std::string unifiedBindings(std::string text) {
+    constexpr std::string_view oldName = "CalibraHUD/";
+    for (size_t pos = 0; (pos = text.find(oldName, pos)) != text.npos; )
+        text.replace(pos, oldName.size(), "ToLissHUD/");
+    return text;
+}
+
+std::string assetData(size_t i) {
+    std::string data(resource(103 + static_cast<unsigned>(i)));
+    return i < 2 ? unifiedBindings(std::move(data)) : std::move(data);
 }
 
 std::string textResource(unsigned id) {
@@ -58,62 +72,132 @@ void addLines(std::string& dest, std::string_view lines, std::string_view eol) {
     }
 }
 
-bool hasAttachment(std::string_view text, std::string_view name) {
-    const auto field = "/_v10_att_file_stl " + std::string(name);
-    for (auto pos = text.find(field); pos != std::string_view::npos; pos = text.find(field, pos + 1)) {
-        if (lineAt(text, pos) == field) return true;
-    }
-    return false;
+void check(bool ok, bool chinese) {
+    if (!ok) throw std::wstring(chinese ?
+        L"挂载表、座舱网格或 HUD 文件不匹配。为保留其他修改，已停止操作。" :
+        L"Attachment, cockpit mesh or HUD file conflict. No changes made.");
 }
 
-std::string patchAcf(std::string text, bool chinese) {
-    const auto eol = lineEnding(text);
-    constexpr std::string_view field = "P _obja/count ";
-    const auto pos = text.find(field);
-    int count = 0;
-    if (pos == std::string::npos ||
-        !(std::istringstream(std::string(lineAt(text, pos).substr(field.size()))) >> count) ||
-        count < 0) {
-        throw std::wstring(chinese ? L"找不到 ACF 的附件表。\n" :
-            L"Aircraft attachment table not found.\n") + acfPath.wstring();
-    }
-
+std::string attachmentBlock(int first, std::string_view eol) {
     std::string block;
     const auto storage = textResource(101);
     const std::string_view templates(storage);
-    std::array<int, 2> index = {-1, -1};
-    for (size_t i = 0; i < attachmentNames.size(); ++i) {
-        if (!hasAttachment(text, attachmentNames[i])) index[i] = count++;
-    }
     const auto split = templates.find("\n\n");
     const std::array fields = {templates.substr(0, split), templates.substr(split + 2)};
     for (size_t i = 0; i < fields.size(); ++i) {
-        if (index[i] < 0) continue;
-        const auto prefix = "P _obja/" + std::to_string(index[i]) + "/";
+        const auto prefix = "P _obja/" + std::to_string(first + i) + "/";
         std::istringstream rows{std::string(fields[i])};
         for (std::string row; std::getline(rows, row);) {
             block.append(prefix).append(row).append(eol);
         }
     }
-    if (!block.empty()) {
-        block.append(field).append(std::to_string(count));
-        text.replace(pos, lineAt(text, pos).size(), block);
-    }
-    return text;
+    return block;
 }
 
-std::string patchCockpit(std::string text, bool chinese) {
-    if (text.find(marker) != std::string::npos) return text;
+struct Aircraft {
+    fs::path cockpit;
+    bool installed = false;
+};
+
+Aircraft patchAcf(std::string& text, bool remove, bool chinese) {
+    Aircraft result;
+    constexpr std::string_view field = "P _obja/count ";
+    constexpr std::string_view prefix = "P _obja/";
+    constexpr std::string_view file = "/_v10_att_file_stl ";
+    const auto pos = text.find(field);
+    check(pos != text.npos && text.find(field, pos + 1) == text.npos, chinese);
+    auto value = lineAt(text, pos).substr(field.size());
+    int count = 0;
+    auto parsed = std::from_chars(value.data(), value.data()+value.size(), count);
+    check(parsed.ec == std::errc{} && parsed.ptr == value.data()+value.size() &&
+          count > 0 && count < 100000, chinese);
+    std::vector<bool> seen(count);
+    std::array<int,2> hud{-1,-1};
+    std::string clean;
+    const auto eol = lineEnding(text);
+    // Discover mounts before renumbering any entries.
+    auto visit = [&](auto process) {
+        for (size_t at = 0; at < text.size();) {
+            auto line = lineAt(text, at);
+            auto end = text.find('\n', at);
+            auto next = end == text.npos ? text.size() : end + 1;
+            int id = -1;
+            if (line.starts_with(prefix) && at != pos) {
+                auto key = line.substr(prefix.size());
+                auto r = std::from_chars(key.data(), key.data()+key.size(), id);
+                check(r.ec == std::errc{} && id >= 0 && id < count &&
+                      r.ptr != key.data()+key.size() && *r.ptr == '/', chinese);
+            }
+            process(at, next, line, id);
+            at = next;
+        }
+    };
+    visit([&](size_t, size_t, std::string_view line, int id) {
+        if (id < 0) return;
+        auto key = line.substr(line.find('/', prefix.size()));
+        if (!key.starts_with(file)) return;
+        check(!seen[id], chinese);
+        seen[id] = true;
+        auto name = key.substr(file.size());
+        for (int i = 0; i < 2; ++i) {
+            if (name == attachmentNames[i]) {
+                check(hud[i] == -1, chinese);
+                hud[i] = id;
+            }
+        }
+        fs::path path = fs::u8path(name.begin(), name.end());
+        if (_wcsicmp(path.filename().c_str(), L"A330_cockpit.obj") == 0) {
+            check(result.cockpit.empty() && !path.has_root_path() &&
+                  std::find(path.begin(), path.end(), fs::path("..")) == path.end(), chinese);
+            result.cockpit = L"objects" / path;
+        }
+    });
+    check(!result.cockpit.empty() && std::count(seen.begin(), seen.end(), true) == count, chinese);
+    result.installed = hud[0] >= 0 || hud[1] >= 0;
+    if (!result.installed) {
+        if (!remove) text.replace(pos, field.size()+value.size(),
+            attachmentBlock(count, eol) + std::string(field) + std::to_string(count+2));
+        return result;
+    }
+    check(hud[0] >= 0 && hud[1] == hud[0]+1, chinese);
+    std::string owned;
+    visit([&](size_t at, size_t next, std::string_view line, int id) {
+        if (id == hud[0] || id == hud[1]) owned.append(text, at, next-at);
+        else if (at == pos) clean.append(field).append(std::to_string(count-2))
+            .append(text, at+line.size(), next-at-line.size());
+        else if (id > hud[1]) {
+            auto slash = line.find('/', prefix.size());
+            clean.append(prefix).append(std::to_string(id-2)).append(text, at+slash, next-at-slash);
+        } else clean.append(text, at, next-at);
+    });
+    check(owned == attachmentBlock(hud[0], eol), chinese);
+    if (remove) text.swap(clean);
+    return result;
+}
+
+void patchCockpit(std::string& text, bool installed, bool remove, bool chinese) {
+    check((text.find(marker) != text.npos) == installed, chinese);
+    if (!installed) check(text.find("CalibraHUD/") == text.npos && text.find("ToLissHUD/") == text.npos, chinese);
+    if (!installed && remove) return;
+    int actualVertices = 0, actualIndices = 0;
     const auto eol = lineEnding(text);
     size_t countsAt = std::string::npos, firstIndex = std::string::npos, indexEnd = 0;
     for (size_t pos = 0; pos < text.size();) {
         const auto line = lineAt(text, pos);
         const auto newline = text.find('\n', pos);
         const auto next = newline == std::string::npos ? text.size() : newline + 1;
-        if (line.starts_with("POINT_COUNTS")) countsAt = pos;
+        if (line.starts_with("POINT_COUNTS")) {
+            check(countsAt == text.npos, chinese);
+            countsAt = pos;
+        }
+        if (line.starts_with("VT ") || line.starts_with("VT\t")) {
+            check(firstIndex == text.npos, chinese);
+            ++actualVertices;
+        }
         if (line.starts_with("IDX ") || line.starts_with("IDX\t") ||
             line.starts_with("IDX10 ") || line.starts_with("IDX10\t")) {
             if (firstIndex == std::string::npos) firstIndex = pos;
+            actualIndices += line.starts_with("IDX10") ? 10 : 1;
             indexEnd = next;
         }
         pos = next;
@@ -123,9 +207,10 @@ std::string patchCockpit(std::string text, bool chinese) {
     if (countsAt == std::string::npos || firstIndex == std::string::npos ||
         !(std::istringstream(std::string(lineAt(text, countsAt))) >>
           keyword >> vertices >> lines >> lights >> indices)) {
-        throw std::wstring(chinese ? L"找不到座舱 OBJ 的顶点或索引表。\n" :
-            L"Cockpit vertex or index table not found.\n") + cockpitPath.wstring();
+        check(false, chinese);
     }
+    check(keyword == "POINT_COUNTS" && countsAt < firstIndex && vertices == actualVertices &&
+          indices == actualIndices && indexEnd < text.size(), chinese);
 
     const auto storage = textResource(102);
     const std::string_view mesh(storage);
@@ -139,7 +224,13 @@ std::string patchCockpit(std::string text, bool chinese) {
 
     std::istringstream numbers{std::string(mesh.substr(indexStart, commandStart - indexStart - 2))};
     std::vector<int> extraIndices;
-    for (int index; numbers >> index;) extraIndices.push_back(vertices + index);
+    for (int index; numbers >> index;) extraIndices.push_back(index);
+    if (installed) {
+        check(vertices >= addedVertices && indices >= static_cast<int>(extraIndices.size()), chinese);
+        vertices -= static_cast<int>(addedVertices);
+        indices -= static_cast<int>(extraIndices.size());
+    }
+    for (auto& index : extraIndices) index += vertices;
     std::string newIndices;
     if (text[indexEnd - 1] != '\n') newIndices.append(eol);
     for (size_t i = 0; i < extraIndices.size();) {
@@ -158,13 +249,49 @@ std::string patchCockpit(std::string text, bool chinese) {
         }
         commands.append(row).append(eol);
     }
-    text.append(commands);
+    const auto updatedCommands = unifiedBindings(commands);
+    const auto original = std::string(lineAt(text, countsAt));
+    const auto header = "# CalibraHUD counts ";
+    if (installed) {
+        if (text.find(updatedCommands) != text.npos) commands = updatedCommands;
+        auto cmd = text.find(commands);
+        check(firstIndex >= newVertices.size() && indexEnd >= newIndices.size() &&
+              text.compare(firstIndex-newVertices.size(), newVertices.size(), newVertices) == 0 &&
+              text.compare(indexEnd-newIndices.size(), newIndices.size(), newIndices) == 0 &&
+              cmd != text.npos && cmd >= indexEnd && text.find(commands, cmd+1) == text.npos, chinese);
+        auto saved = text.find(header);
+        std::string restored = "POINT_COUNTS " + std::to_string(vertices) + " " +
+            std::to_string(lines) + " " + std::to_string(lights) + " " + std::to_string(indices);
+        size_t length = original.size();
+        if (saved != text.npos) {
+            check(saved == countsAt + length + eol.size(), chinese);
+            auto row = lineAt(text, saved);
+            restored = row.substr(std::string_view(header).size());
+            int v, l, t, n;
+            std::istringstream input(restored);
+            check((input >> keyword >> v >> l >> t >> n) && keyword == "POINT_COUNTS" &&
+                  v == vertices && l == lines && t == lights && n == indices, chinese);
+            length += eol.size() + row.size();
+        }
+        if (!remove) {
+            text.replace(cmd, commands.size(), updatedCommands);
+            return;
+        }
+        text.erase(cmd, commands.size());
+        text.erase(indexEnd-newIndices.size(), newIndices.size());
+        text.erase(firstIndex-newVertices.size(), newVertices.size());
+        text.replace(countsAt, length, restored);
+        check(text.find(marker) == text.npos && text.find("CalibraHUD/") == text.npos &&
+              text.find("ToLissHUD/") == text.npos, chinese);
+        return;
+    }
+    text.append(updatedCommands);
     text.insert(indexEnd, newIndices);
     text.insert(firstIndex, newVertices);
-    text.replace(countsAt, lineAt(text, countsAt).size(),
+    text.replace(countsAt, original.size(),
         "POINT_COUNTS " + std::to_string(vertices + addedVertices) + " " + std::to_string(lines) +
-        " " + std::to_string(lights) + " " + std::to_string(indices + extraIndices.size()));
-    return text;
+        " " + std::to_string(lights) + " " + std::to_string(indices + extraIndices.size()) +
+        std::string(eol) + header + original);
 }
 
 File read(const fs::path& path, bool chinese, bool required = false) {
@@ -201,11 +328,6 @@ void write(const fs::path& path, const File& data, bool chinese) {
     throw std::wstring(chinese ? L"无法写入文件。\n" : L"Could not write the file.\n") + path.wstring();
 }
 
-fs::path backupPath(fs::path path) {
-    path += L".hud_backup";
-    return path;
-}
-
 struct Change {
     fs::path path;
     File before;
@@ -216,6 +338,7 @@ void writeChanges(const std::vector<Change>& changes, bool chinese) {
     size_t done = 0;
     try {
         for (const auto& change : changes) {
+            check(read(change.path, chinese) == change.before, chinese);
             if (change.before != change.after) write(change.path, change.after, chinese);
             ++done;
         }
@@ -223,14 +346,13 @@ void writeChanges(const std::vector<Change>& changes, bool chinese) {
         bool rolledBack = true;
         while (done > 0) {
             const auto& change = changes[--done];
-            // Keep original copies on disk even if a later write fails.
-            if (change.path.extension() == L".hud_backup" || change.before == change.after) continue;
+            if (change.before == change.after) continue;
             try { write(change.path, change.before, chinese); }
             catch (const std::wstring&) { rolledBack = false; }
         }
         if (rolledBack) throw;
-        throw error + (chinese ? L"\n自动还原未完成，可使用「恢复备份」。" :
-            L"\nAutomatic rollback was incomplete. Use Restore backup.");
+        throw error + (chinese ? L"\n自动还原未完成，请检查机模文件。" :
+            L"\nAutomatic rollback was incomplete. Check the aircraft files.");
     }
 }
 
@@ -240,7 +362,8 @@ struct OperationLock {
 };
 } // namespace
 
-void applyHud(const fs::path& folder, bool restore, bool chinese) {
+void applyHud(const fs::path& folder, Action action, bool chinese) {
+    const bool remove = action == Action::Remove;
     const auto root = fs::absolute(folder);
     const OperationLock lock{CreateFileW((root / L".hud_install.lock").c_str(), GENERIC_WRITE, 0,
         nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr)};
@@ -248,41 +371,70 @@ void applyHud(const fs::path& folder, bool restore, bool chinese) {
         throw std::wstring(chinese ? L"无法打开机模目录进行写入。\n" :
             L"Could not open the aircraft folder for writing.\n") + root.wstring();
     }
-    const auto acf = root / acfPath;
-    const auto cockpit = root / cockpitPath;
-    std::vector<Change> changes;
-    if (restore) {
-        changes.push_back({acf, read(acf, chinese), read(backupPath(acf), chinese, true)});
-        changes.push_back({cockpit, read(cockpit, chinese), read(backupPath(cockpit), chinese, true)});
-        for (const auto* relative : assets) {
-            const auto path = root / relative;
-            changes.push_back({path, read(path, chinese), read(backupPath(path), chinese)});
-        }
-    } else {
-        auto aircraft = read(acf, chinese, true);
-        auto model = read(cockpit, chinese, true);
-        auto patchedAircraft = patchAcf(*aircraft, chinese);
-        auto patchedModel = patchCockpit(*model, chinese);
-        const bool alreadyInstalled = hasAttachment(*aircraft, attachmentNames[0]) ||
-            model->find(marker) != std::string::npos;
-
-        for (const auto* original : {&acf, &cockpit}) {
-            auto backup = backupPath(*original);
-            if (!fs::exists(backup)) {
-                changes.push_back({std::move(backup), std::nullopt, original == &acf ? aircraft : model});
-            }
-        }
+    const auto lr = root / L"A330.acf";
+    check(fs::is_regular_file(lr) != fs::is_regular_file(root / acfPath), chinese);
+    const auto acf = fs::is_regular_file(lr) ? lr : root / acfPath;
+    const auto backup = [](fs::path path) { return path.concat(L".hud_backup"); };
+    if (action == Action::Restore) {
+        auto original = read(backup(acf), chinese);
+        if (!original) throw std::wstring(chinese ? L"未找到 HUD 备份。" : L"No HUD backup found.");
+        const auto saved = patchAcf(*original, true, chinese);
+        check(!saved.installed, chinese);
+        const auto cockpit = root / saved.cockpit;
+        const auto relative = fs::relative(cockpit, root / L"objects");
+        check(!relative.empty() && *relative.begin() != L"..", chinese);
+        auto mesh = read(backup(cockpit), chinese, true);
+        patchCockpit(*mesh, false, true, chinese);
+        std::vector<Change> changes;
         for (size_t i = 0; i < assets.size(); ++i) {
-            const auto path = root / assets[i];
+            auto path = root / assets[i];
             auto current = read(path, chinese);
-            const auto backup = backupPath(path);
-            if (!alreadyInstalled && current && !fs::exists(backup)) {
-                changes.push_back({backup, std::nullopt, current});
-            }
-            changes.push_back({path, std::move(current), std::string(resource(103 + static_cast<unsigned>(i)))});
+            check(!current || *current == resource(103 + static_cast<unsigned>(i)) || *current == assetData(i), chinese);
+            changes.push_back({path, std::move(current), std::nullopt});
         }
-        changes.push_back({cockpit, std::move(model), std::move(patchedModel)});
-        changes.push_back({acf, std::move(aircraft), std::move(patchedAircraft)});
+        changes.push_back({cockpit, read(cockpit, chinese), std::move(mesh)});
+        changes.push_back({acf, read(acf, chinese), std::move(original)});
+        writeChanges(changes, chinese);
+        return;
     }
+    auto aircraft = read(acf, chinese, true);
+    check(aircraft->find("ToLissHUD.obj") == std::string::npos, chinese);
+    auto updated = *aircraft;
+    const auto state = patchAcf(updated, remove, chinese);
+    const auto cockpit = root / state.cockpit;
+    const auto relative = fs::relative(cockpit, root / L"objects");
+    check(!relative.empty() && *relative.begin() != L"..", chinese);
+    auto model = read(cockpit, chinese, true);
+    auto patched = *model;
+    const bool legacy = state.installed && model->find("# CalibraHUD counts ") == model->npos;
+    patchCockpit(patched, state.installed, remove, chinese);
+    if (remove && !state.installed) return;
+
+    std::vector<Change> changes;
+    for (size_t i = 0; i < assets.size(); ++i) {
+        const auto path = root / assets[i];
+        auto current = read(path, chinese);
+        auto expected = assetData(i);
+        check(!current || (state.installed && (*current == expected ||
+              *current == resource(103 + static_cast<unsigned>(i)))), chinese);
+        File next;
+        if (!remove) next = std::move(expected);
+        else if (legacy) next = read(fs::path(path).concat(L".hud_backup"), chinese);
+        changes.push_back({path, std::move(current), std::move(next)});
+    }
+    if (!remove && !state.installed) {
+        // Keep the first clean pair across reinstalls and removals.
+        auto savedAcf = read(backup(acf), chinese);
+        auto savedMesh = read(backup(cockpit), chinese);
+        check(savedAcf.has_value() == savedMesh.has_value(), chinese);
+        if (!savedAcf) {
+            changes.insert(changes.begin(), {
+                {backup(acf), std::nullopt, aircraft},
+                {backup(cockpit), std::nullopt, model}
+            });
+        }
+    }
+    changes.push_back({cockpit, std::move(model), std::move(patched)});
+    changes.push_back({acf, std::move(aircraft), std::move(updated)});
     writeChanges(changes, chinese);
 }

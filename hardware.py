@@ -1,4 +1,4 @@
-"""Convert the user-supplied FBW LOD01 HUD to Airbus OBJ8 attachments."""
+"""Convert the user-supplied FBW LOD01 HUD to ToLiss OBJ8 attachments."""
 import json
 from pathlib import Path
 import numpy as np
@@ -7,6 +7,7 @@ from math import sin,cos,tau
 from PIL import Image,ImageFont,ImageDraw
 
 # Coordinates in metres in the cockpit_INN attachment frame, +Z aft.
+PANEL=(-.518,.375,-4.410)
 def xyz(v): return ' '.join(f'{k:.7f}' for k in v)
 def translate(p): return f'ANIM_trans {xyz(p)} {xyz(p)}'
 panelrot='ANIM_rotate 1 0 0 -18 -18'
@@ -87,9 +88,9 @@ class Mesh:
         return ['IDX10 '+' '.join(map(str,self.i[j:j+10])) for j in range(0,bulk,10)]+[f'IDX {i}' for i in self.i[bulk:]]
     def export(self,glass=False):
         self.flush()
-        header=['I','800','OBJ','','GLOBAL_cockpit_lit','TEXTURE CalibraHUD.png']
+        header=['I','800','OBJ','','GLOBAL_cockpit_lit','TEXTURE ToLissHUD.png']
         if glass: header+=['BLEND_GLASS']
-        else: header+=['TEXTURE_LIT CalibraHUD_LIT.png']
+        else: header+=['TEXTURE_LIT ToLissHUD_LIT.png']
         header+=[f'POINT_COUNTS {len(self.v)} 0 0 {len(self.i)}']
         return ('\n'.join(header+self.v+self.indices()+self.cmd)+'\n').encode()
 
@@ -125,8 +126,8 @@ def atlas(folder):
         t=pi*(.85+i/300*1.27)
         pen.ellipse(bounds(11.5*cos(t),-11.5*sin(t),.32),fill=ink)
     pen.polygon([pos(9.55,-3.4),pos(12.65,-4.3),pos(9.6,-6.9)],fill=ink)
-    im.save(folder/'CalibraHUD.png')
-    # Recover antialiased lettering from the painted face only. Match Airbus text_LIT.
+    im.save(folder/'ToLissHUD.png')
+    # Recover antialiased lettering from the painted face only. Match ToLiss text_LIT.
     mask=im.crop((0,0,2048,512)).getchannel('R').point(
         lambda r: max(0,(r-65)*255/(247-65)))
     lit=Image.new('RGB',im.size)
@@ -136,7 +137,7 @@ def atlas(folder):
     glow=ImageDraw.Draw(lit)
     glow.rectangle((1250,800,1410,970),fill='#ff9659')
     glow.rectangle((640,580,1000,735),fill='#150f0b')
-    lit.save(folder/'CalibraHUD_LIT.png')
+    lit.save(folder/'ToLissHUD_LIT.png')
 
 # FBW's MSFS export uses clockwise indices, byte normals, interleaved buffers
 # and a cockpit coordinate system rotated 180 degrees about the vertical.
@@ -210,7 +211,7 @@ class Interior:
         # Only keep keys at changes of angular velocity.
         keys=[0,*list(np.flatnonzero(abs(np.diff(angles,2))>.01)+1),len(times)-1]
         origin=self.position(name)+(OFFSET if name==ARM else 0)
-        return ['ANIM_begin',translate(origin),'ANIM_rotate_begin 1 0 0 CalibraHUD/stow',
+        return ['ANIM_begin',translate(origin),'ANIM_rotate_begin 1 0 0 ToLissHUD/stow',
                 *(f'ANIM_rotate_key {times[i]/times[-1]:.6f} {angles[i]:.4f}' for i in keys),
                 'ANIM_rotate_end']
 
@@ -224,13 +225,13 @@ A332_PANEL_Y=.83075
 A332_PANEL_Z=1.91406-(A332_PANEL_Y-.81837)*np.tan(np.deg2rad(18))+.00025
 A332_PANEL=np.array([A332_PANEL_X,A332_PANEL_Y,A332_PANEL_Z])-A332_OFFSET
 
-def panel(m,src):
-    light='sim/cockpit2/electrical/instrument_brightness_ratio_manual[13]'
+def panel(m,src,calibra=False):
+    light='sim/cockpit2/electrical/instrument_brightness_ratio_manual[13]' if calibra else 'ckpt/brt/fcu'
 
-    m.flush('ANIM_begin',translate(A332_PANEL),panelrot,f'ATTR_light_level 0 1 {light} 1500')
+    m.flush('ANIM_begin',translate(A332_PANEL if calibra else PANEL),panelrot,f'ATTR_light_level 0 1 {light} 1500')
     # Crop the blank atlas margins to fit the tapered A332 glareshield.
     # Keep physical label, switch and click-target spacing unchanged.
-    w,h,screw=(94,44,17)
+    w,h,screw=(94,44,17) if calibra else (106,50,19)
     m.shell((0,0,-1),w,h,4,6,1.3,BODY)
     x,y=(w-4)/2000,(h-4)/2000
     corners=[(-x,-y),(x,-y),(x,y),(-x,y)]
@@ -238,7 +239,7 @@ def panel(m,src):
               uv=[(.5+u/.102,.75+v/.092) for u,v in corners])
     m.turn((-12.5,screw,5),[(0,2.9),(.6,2.9),(1,2.5),(1.2,0)],STEEL)
     m.shell((-12.5,screw,6.2),3.6,.65,.3,.16,.05,BLACK)
-    # Un-tilt FBW's glareshield and fit the controls to the Airbus faceplate.
+    # Un-tilt FBW's glareshield and fit the controls to the ToLiss faceplate.
     t=.301
     R=np.array([[1,0,0],[0,cos(t),-sin(t)],[0,sin(t),cos(t)]])
     knob='KNOB_EFIS_HUD_L_BRIGHTNESS'
@@ -247,13 +248,13 @@ def panel(m,src):
     for name,x,depth,col,k in [(button,BUTTON_X,.0055,RIM,1.22),(switch,SWITCH_X,.0046,STEEL,.97)]:
         src.emit(m,'BASE_'+name,(col[0],.35),np.array([x,0,depth])-k*R@src.position(name),R,k)
     m.flush()
-    m.flush('ANIM_begin',translate((SWITCH_X,0,.0046)),'ANIM_rotate 1 0 0 5.7 45.7 0 1 CalibraHUD/xwind_active')
+    m.flush('ANIM_begin',translate((SWITCH_X,0,.0046)),'ANIM_rotate 1 0 0 5.7 45.7 0 1 ToLissHUD/xwind_active')
     src.emit(m,switch,LIGHT,(0,0,.001),R,.72)
     m.flush()
-    m.flush('ANIM_end','ANIM_begin',translate((BUTTON_X,0,.0055)),'ANIM_trans 0 0 0 0 0 -0.0031 0 1 CalibraHUD/pressed')
+    m.flush('ANIM_end','ANIM_begin',translate((BUTTON_X,0,.0055)),'ANIM_trans 0 0 0 0 0 -0.0031 0 1 ToLissHUD/pressed')
     src.emit(m,button,DARK,0,R,1.22)
     m.flush()
-    m.flush('ANIM_end','ANIM_begin','ANIM_rotate 0 0 1 117 -117 0 1 CalibraHUD/brightness')
+    m.flush('ANIM_end','ANIM_begin','ANIM_rotate 0 0 1 117 -117 0 1 ToLissHUD/brightness')
     yaw=-.0304
     Y=np.array([[cos(yaw),0,sin(yaw)],[0,1,0],[-sin(yaw),0,cos(yaw)]])
     # Center the molded index groove on the local +Y axis.
@@ -264,7 +265,7 @@ def panel(m,src):
     m.flush()
     m.flush('ANIM_end','ATTR_light_level_reset','ANIM_end')
 
-def generate(folder):
+def generate(folder,calibra=False):
     atlas(folder)
     src=Interior()
     m=Mesh()
@@ -285,46 +286,55 @@ def generate(folder):
     src.emit(m,FRAME,DARK,0)
     m.flush()
     m.flush('ANIM_end','ANIM_end')
-    panel(m,src)
+    panel(m,src,calibra)
     glass=Mesh()
     glass.flush('ATTR_no_shadow',*src.joint(ARM),*src.joint(FRAME))
     src.emit(glass,PANE,GLASS)
     glass.flush()
     glass.flush('ANIM_end','ANIM_end')
-    (folder/'CalibraHUD.obj').write_bytes(m.export())
-    (folder/'CalibraHUDGlass.obj').write_bytes(glass.export(True))
+    (folder/'ToLissHUD.obj').write_bytes(m.export())
+    (folder/'ToLissHUDGlass.obj').write_bytes(glass.export(True))
 
-def patch_cockpit(data):
+def patch_cockpit(data,calibra=False):
     text=data.decode('latin1').replace('\r\n','\n')
     counts=re.search(r'POINT_COUNTS\s+(\d+)\s+0\s+0\s+(\d+)',text)
     v,i=map(int,counts.groups())
     m=Mesh(v,i)
-    m.flush("ANIM_begin",translate(A332_OFFSET))
-    m.flush('ATTR_no_cockpit','ATTR_draw_disable','ANIM_begin',translate(A332_PANEL),panelrot)
-    for x,cmd in [(SWITCH_X,'ATTR_manip_command button CalibraHUD/xwind HUD NORM / X-WIND'),
-                  (0,'ATTR_manip_drag_axis rotate_large 0.060 0 0 0 1 CalibraHUD/brightness HUD OFF / BRT'),
-                  (BUTTON_X,'ATTR_manip_command button CalibraHUD/declutter HUD DECLUTTER')]:
+    if calibra: m.flush("ANIM_begin",translate(A332_OFFSET))
+    m.flush('ATTR_no_cockpit','ATTR_draw_disable','ANIM_begin',translate(A332_PANEL if calibra else PANEL),panelrot)
+    for x,cmd in [(SWITCH_X,'ATTR_manip_command button ToLissHUD/xwind HUD NORM / X-WIND'),
+                  (0,'ATTR_manip_drag_axis rotate_large 0.060 0 0 0 1 ToLissHUD/brightness HUD OFF / BRT'),
+                  (BUTTON_X,'ATTR_manip_command button ToLissHUD/declutter HUD DECLUTTER')]:
         w,h,d={SWITCH_X:(.015,.023,.021),0:(.019,.019,.016),BUTTON_X:(.014,.014,.008)}[x]
         m.box(x,0,.005+d/2,w,h,d)
         m.flush(cmd,*(['ATTR_manip_wheel 0.060'] if x==0 else []))
     src=Interior()
     m.flush('ANIM_end',*src.joint(ARM),*src.joint(LOCK))
     m.box(0,0,0,.044,.057,.092)
-    m.flush('ATTR_manip_command button CalibraHUD/stow_toggle Stow / deploy HUD')
+    m.flush('ATTR_manip_command button ToLissHUD/stow_toggle Stow / deploy HUD')
     m.flush('ANIM_end','ANIM_end','ATTR_manip_none','ATTR_draw_enable')
-    m.flush("ANIM_end")
+    if calibra: m.flush("ANIM_end")
     text=text[:counts.start()]+f'POINT_COUNTS {v+len(m.v)} 0 0 {i+len(m.i)}'+text[counts.end():]
     end=max(t.end() for t in re.finditer(r'^IDX.*$',text,re.M))
     text=text[:end]+'\n'+'\n'.join(m.indices())+text[end:]
     start=text.index('\nIDX')
     text=text[:start]+'\n'+'\n'.join(m.v)+text[start:]
-    text+='\n# CalibraHUD\n'+'\n'.join(m.cmd)+'\n'
+    text+='\n# ToLissHUD\n'+'\n'.join(m.cmd)+'\n'
     return text.replace('\n','\r\n').encode('latin1')
 
-def patch_a332(data):
+def patch_acf(data):
+    text=data.decode('latin1')
+    for source,index,file in [(4,51,'ToLissHUD.obj'),(44,52,'ToLissHUDGlass.obj')]:
+        block=re.findall(f'^P _obja/{source}/.*$',text,re.M)
+        block=[re.sub(r'(_v10_att_file_stl ).*',r'\g<1>'+file,line).replace(f'_obja/{source}/',f'_obja/{index}/') for line in block]
+        assert len(block)==14
+        text=text.replace('P _obja/6/_obj_flags','\n'.join(block)+'\nP _obja/6/_obj_flags',1)
+    return text.replace('P _obja/count 51\n','P _obja/count 53\n').encode('latin1')
+
+def patch_a330(data,count):
     text=data.decode('latin1').replace('\r\n','\n')
     blocks=[]
-    for source,index,file in [(17,64,'CalibraHUD.obj'),(30,65,'CalibraHUDGlass.obj')]:
+    for source,index,file in [(17,count,'ToLissHUD.obj'),(30,count+1,'ToLissHUDGlass.obj')]:
         prefix=f'P _obja/{source}/'
         fields=dict(l[len(prefix):].split(' ',1) for l in text.splitlines() if l.startswith(prefix))
         assert len(fields)==13
@@ -332,4 +342,4 @@ def patch_a332(data):
         for axis,val in zip('xyz',A332_MOUNT):
             fields[f'_v10_att_{axis}_acf_prt_ref']=f'{val:.9f}'
         blocks.extend(f'P _obja/{index}/{key} {val}' for key,val in fields.items())
-    return text.replace('P _obja/count 64\n','\n'.join(blocks)+'\nP _obja/count 66\n').encode('latin1')
+    return text.replace(f'P _obja/count {count}\n','\n'.join(blocks)+f'\nP _obja/count {count+2}\n').encode('latin1')

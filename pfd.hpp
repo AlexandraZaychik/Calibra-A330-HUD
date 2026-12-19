@@ -17,7 +17,7 @@ inline double mhz(double v) {
 }
 struct Pfd {
     double ldev=absent,vdev=absent;
-    bool npa=false;
+    bool npa=false, npaValid=false;
     bool trkFpa=false;
     double selectedFpa=absent;
     double loc=absent, gs=absent, course=absent, slope=absent, freq=absent, dme=absent;
@@ -34,6 +34,12 @@ struct Pfd {
     bool boxAP=false, boxFD=false, boxThr=false, stallMode=false;
     bool attOK=true, altOK=true, iasOK=true, hdgOK=true;
     int brake=0;
+    std::wstring marker;
+    bool spoilers=false;
+    enum class Reverse { Stowed, Transit, Deployed, Failed };
+    Reverse reversers[2]{};
+    double headingTarget=absent, econMin=absent, econMax=absent, profile=absent;
+    bool betaTarget=false;
 
     template<class Reader> void readCalibra(Reader& r,const float* bugs,bool ground) {
         auto n=[&](const char* key){return r.number(key,absent);};
@@ -65,5 +71,83 @@ struct Pfd {
         if(ident.size()>5) ident.clear();
     }
 
+    template<class Reader> void read(Reader& r) {
+        auto n=[&](std::string key){return r.number(key,absent);};
+        auto a=[&](std::string key){return n("AirbusFBW/"+key);};
+        auto p=[&](std::string key){return n("toliss_airbus/pfdoutputs/general/"+key);};
+        auto c=[&](std::string key){return n("toliss_airbus/pfdoutputs/captain/"+key);};
+        auto v=[](double x){return checked(x,30,450);};
+        // Dots from XP when available. Never equate a missing receiver with a centred beam.
+        freq=mhz(p("ils_frequency"));
+        const double nav=mhz(n("sim/cockpit/radios/nav1_freq_hz"));
+        const bool paired=std::isfinite(freq) && std::abs(freq-nav)<.005;
+        auto deviation=[&](bool verticalAxis){
+            auto prefix=std::string("sim/cockpit2/radios/indicators/nav1_");
+            auto valid=a(verticalAxis?"GSonCapt":"LOConCapt");
+            if (valid==0) return absent;
+            if (paired && n(prefix+(verticalAxis?"display_vertical":"display_horizontal"))==1) {
+                double dots=checked(n(prefix+(verticalAxis?"vdef_dots_pilot":"hdef_dots_pilot")),-10,10);
+                if (std::isfinite(dots)) return dots;
+            }
+            return valid==1 ? checked(a(verticalAxis?"GSvalCapt":"LOCvalCapt"),-5,5) : absent;
+        };
+        npa=a("NPAScalesCapt")>0;
+        ldev=vdev=absent;
+        npaValid=npa && a("NPAValid")==1;
+        if(npaValid && n("sim/cockpit/radios/gps_fromto")==1) {
+            ldev=checked(n("sim/cockpit2/radios/indicators/gps_hdef_dots_pilot"),-10,10);
+            if(n("sim/cockpit/radios/gps_has_glideslope")==1)
+                vdev=checked(n("sim/cockpit/radios/gps_vdef_dot"),-10,10);
+        }
+        loc=deviation(false); gs=deviation(true);
+        course=checked(a("ILSCrs"),0,360);
+        slope=checked(std::abs(p("ils_slope")),1,8);
+        double reference=a("HDGTRKmode");
+        if(!std::isfinite(reference)) reference=n("sim/cockpit2/autopilot/trk_fpa");
+        trkFpa=reference==1;
+        selectedFpa=trkFpa?checked(n("sim/cockpit2/autopilot/fpa"),-9.9,9.9):absent;
+        dme=checked(p("dme_distance"),0.001,399);
+        if(paired && n("sim/cockpit2/radios/indicators/nav1_has_dme")==1) {
+            auto nm=checked(n("sim/cockpit2/radios/indicators/nav1_dme_distance_nm"),0,399);
+            if(std::isfinite(nm)) dme=nm;
+        }
+        ident.clear();
+        if (a("ILS1IDValid")==1) {
+            for(char ch:r.layer("AirbusFBW/ILS1ID"))
+                if ((ch>='A'&&ch<='Z')||(ch>='0'&&ch<='9')) ident+=ch;
+            if(ident.size()>5) ident.clear();
+        }
+        speed=v(p("ap_speed_value")); altitude=checked(p("ap_alt_target_value"),0,50000);
+        v1=v(n("toliss_airbus/performance/V1")); v2=v(n("toliss_airbus/performance/V2"));
+        vr=v(p("VR_value")); vls=v(p("VLS_value")); vmax=v(p("VMax_value"));
+        vfe=v(p("VFENext_value")); vf=v(p("VF_value")); vs=v(p("VS_value"));
+        gd=v(p("VGreenDot_value")); prot=v(p("VAProt_value")); alpha=v(p("VAlphaMax_value"));
+        vmo=v(a("VMO"));
+        stall=v(p("VSW_value")); stallMode=a("ShowStallWarnSpeed")==1;
+        flap=checked(a("FlapLeverRatio"),0,1); yaw=checked(a("YawBar1"),-1,1);
+        stdBaro=a("BaroStdCapt")==1; fl=a("AltitudeTargetIsFL")==1;
+        econMin=v(a("EconSpdMinCapt")); econMax=v(a("EconSpdMaxCapt"));
+        betaTarget=a("UseBetaTarget")==1;
+        const double phase=a("APPhase");
+        profile=(phase==4 || phase==5)?checked(a("DescentProfileAlt_FMS1"),1,50000):absent;
+        headingTarget=a("HDGdashed")==0?checked(n("sim/cockpit2/autopilot/heading_dial_deg_mag_pilot"),0,360):absent;
+        managed=a("SPDmanaged")==1; altManaged=a("ALTmanaged")==1;
+        metric=a("MetricAlt")==1;
+        altConstraint=a("ALTisCstr")==1;
+        currentM=metric?checked(a("ALTCapt_M"),-1000,20000):absent;
+        // FCUALT_M belongs to the selected altitude, not an intervening FG constraint.
+        targetM=metric && !altConstraint && std::abs(p("ap_altitude_reference")-altitude)<1
+            ?checked(a("FCUALT_M"),0,20000):absent;
+        takeoff=p("show_to_speeds")==1;
+        boxAP=p("ap_engage_boxed")==1; boxFD=p("fd_engage_boxed")==1;
+        boxThr=p("athr_engage_boxed")==1;
+        attOK=a("CaptATTValid")!=0; altOK=a("CaptALTValid")!=0;
+        iasOK=a("CaptIASValid")!=0; hdgOK=a("CaptHDGValid")!=0;
+        brake=a("AutoBrkMax")>0?3:a("AutoBrkMed")>0?2:a("AutoBrkLo")>0?1:0;
+        drift=checked(c("drift_angle"),-90,90); fpa=checked(c("flight_path_angle"),-90,90);
+        pitch=checked(c("pitch_angle"),-90,90); bank=checked(c("roll_angle"),-180,180);
+        vertical=checked(c("vertical_speed"),-15000,15000);
+        fdPitch=checked(p("fd1_pitch_cmd"),-30,30); fdRoll=checked(p("fd1_roll_cmd"),-45,45);
+    }
 };
 }

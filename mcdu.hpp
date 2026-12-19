@@ -16,15 +16,37 @@ inline void mergeLayer(std::string& out,const std::string& layer) {
         out[i]=(out[i]==' '||out[i]==layer[i])?layer[i]:'?';
     }
 }
+enum class GpsPrimary { Unknown, Available, Lost };
+inline GpsPrimary gpsMessage(const std::string& line) {
+    if(line.find("GPS")==line.npos) return GpsPrimary::Unknown;
+    std::string msg;
+    for(char ch:line) {
+        if(ch==' ' && (msg.empty() || msg.back()==' ')) continue;
+        msg+=ch;
+    }
+    if(!msg.empty() && msg.back()==' ') msg.pop_back();
+    if(msg.find("GPS PRIMARY LOST")!=msg.npos) return GpsPrimary::Lost;
+    // Never clear a latched loss on partial, conflicting or unrelated text.
+    return msg=="GPS PRIMARY" ? GpsPrimary::Available : GpsPrimary::Unknown;
+}
 struct Screen {
     std::string title,subtitle,label6,cont6,label1,cont1,markers;
+    GpsPrimary gps=GpsPrimary::Unknown;
 };
+// An acknowledged loss may disappear from the scratchpad. Wait for an
+// explicit recovery. Positive indications otherwise apply only while visible.
+inline GpsPrimary gpsStatus(GpsPrimary previous,GpsPrimary a,GpsPrimary b) {
+    if(a==GpsPrimary::Lost || b==GpsPrimary::Lost) return GpsPrimary::Lost;
+    if(a==GpsPrimary::Available || b==GpsPrimary::Available) return GpsPrimary::Available;
+    return previous==GpsPrimary::Lost ? previous : GpsPrimary::Unknown;
+}
 template<class ReadLine> Screen calibraScreen(ReadLine read) {
     auto line=[&](int i){return trim(read(i));};
     Screen s{line(0),"",line(11),line(12),line(1),line(2),""};
     if(s.title.starts_with("FROM")) s.subtitle=s.title;
     for(int i=1;i<=13;++i) {
         auto text=line(i);
+        if(s.gps!=GpsPrimary::Lost) s.gps=gpsStatus(GpsPrimary::Unknown,s.gps,gpsMessage(text));
         for(auto flag:{"TMPY","TEMPY","SEC F-PLN","SECONDARY"})
             if(text.find(flag)!=text.npos) s.markers+=flag;
     }

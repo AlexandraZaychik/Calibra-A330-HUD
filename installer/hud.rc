@@ -4,3 +4,20 @@
 104 RCDATA "resources/3"
 105 RCDATA "resources/4"
 106 RCDATA "resources/5"
+1 VERSIONINFO
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904B0"
+  BEGIN
+   VALUE "FileVersion", "0.2"
+   VALUE "ProductVersion", "v0.2"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x409, 1200
+ END
+END
